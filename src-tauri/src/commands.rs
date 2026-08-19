@@ -14,7 +14,10 @@ pub async fn add_transfer_job(
     dest_dir: String,
     is_move: bool,
 ) -> Result<String, String> {
-    let job_id = queue_manager.add_job(src_paths, dest_dir, is_move).await?;
+    let job_id = queue_manager
+        .add_job(src_paths, dest_dir, is_move)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(job_id.to_string())
 }
 

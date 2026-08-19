@@ -1,5 +1,6 @@
+use crate::errors::{CopyError, Result};
+use ahash::AHashMap as HashMap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::sync::Mutex;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -37,8 +38,8 @@ pub struct ConflictManager {
 impl ConflictManager {
     pub fn new() -> Self {
         Self {
-            channels: Mutex::new(HashMap::new()),
-            job_resolutions: Mutex::new(HashMap::new()),
+            channels: Mutex::new(HashMap::default()),
+            job_resolutions: Mutex::new(HashMap::default()),
         }
     }
 
@@ -66,7 +67,7 @@ impl ConflictManager {
         dest_size: u64,
         dest_modified: u64,
         emit_event: F,
-    ) -> Result<ConflictResolution, String>
+    ) -> Result<ConflictResolution>
     where
         F: Fn(ConflictInfo),
     {
@@ -95,9 +96,9 @@ impl ConflictManager {
         });
 
         // Await frontend response
-        let resolution = rx
-            .await
-            .map_err(|e| format!("Failed to receive conflict resolution: {}", e))?;
+        let resolution = rx.await.map_err(|e| {
+            CopyError::Conflict(format!("Failed to receive conflict resolution: {}", e))
+        })?;
 
         // Cleanup
         {

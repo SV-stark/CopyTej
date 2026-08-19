@@ -1,3 +1,4 @@
+use crate::errors::{CopyError, Result};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::fs::File;
@@ -13,15 +14,17 @@ pub enum HashAlgorithm {
     Sha256,
 }
 
-fn hash_file_internal(file: &File, algorithm: HashAlgorithm) -> Result<String, String> {
+fn hash_file_internal(file: &File, algorithm: HashAlgorithm) -> Result<String> {
     // Try zero-copy memory mapping for files > 64 KB
     if let Ok(metadata) = file.metadata() {
         if metadata.len() > 64 * 1024 {
             if let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(file) } {
                 return match algorithm {
                     HashAlgorithm::Blake3 => {
-                        let hash = blake3::hash(&mmap);
-                        Ok(hash.to_hex().to_string())
+                        // Multi-threaded BLAKE3 tree-hashing accelerated via Rayon
+                        let mut hasher = blake3::Hasher::new();
+                        hasher.update_rayon(&mmap);
+                        Ok(hasher.finalize().to_hex().to_string())
                     }
                     HashAlgorithm::XxHash3 => {
                         let hash = xxhash_rust::xxh3::xxh3_64(&mmap);
@@ -54,11 +57,14 @@ fn hash_file_internal(file: &File, algorithm: HashAlgorithm) -> Result<String, S
             loop {
                 let bytes_read = file_ref
                     .read(&mut buffer)
-                    .map_err(|e| format!("Read error during hashing: {}", e))?;
+                    .map_err(|e| CopyError::IoWithPath {
+                        path: "stream".to_string(),
+                        source: e,
+                    })?;
                 if bytes_read == 0 {
                     break;
                 }
-                hasher.update(&buffer[..bytes_read]);
+                hasher.update_rayon(&buffer[..bytes_read]);
             }
             Ok(hasher.finalize().to_hex().to_string())
         }
@@ -67,7 +73,10 @@ fn hash_file_internal(file: &File, algorithm: HashAlgorithm) -> Result<String, S
             loop {
                 let bytes_read = file_ref
                     .read(&mut buffer)
-                    .map_err(|e| format!("Read error during hashing: {}", e))?;
+                    .map_err(|e| CopyError::IoWithPath {
+                        path: "stream".to_string(),
+                        source: e,
+                    })?;
                 if bytes_read == 0 {
                     break;
                 }
@@ -80,7 +89,10 @@ fn hash_file_internal(file: &File, algorithm: HashAlgorithm) -> Result<String, S
             loop {
                 let bytes_read = file_ref
                     .read(&mut buffer)
-                    .map_err(|e| format!("Read error during hashing: {}", e))?;
+                    .map_err(|e| CopyError::IoWithPath {
+                        path: "stream".to_string(),
+                        source: e,
+                    })?;
                 if bytes_read == 0 {
                     break;
                 }
@@ -93,7 +105,10 @@ fn hash_file_internal(file: &File, algorithm: HashAlgorithm) -> Result<String, S
             loop {
                 let bytes_read = file_ref
                     .read(&mut buffer)
-                    .map_err(|e| format!("Read error during hashing: {}", e))?;
+                    .map_err(|e| CopyError::IoWithPath {
+                        path: "stream".to_string(),
+                        source: e,
+                    })?;
                 if bytes_read == 0 {
                     break;
                 }
@@ -106,7 +121,10 @@ fn hash_file_internal(file: &File, algorithm: HashAlgorithm) -> Result<String, S
             loop {
                 let bytes_read = file_ref
                     .read(&mut buffer)
-                    .map_err(|e| format!("Read error during hashing: {}", e))?;
+                    .map_err(|e| CopyError::IoWithPath {
+                        path: "stream".to_string(),
+                        source: e,
+                    })?;
                 if bytes_read == 0 {
                     break;
                 }
@@ -117,27 +135,29 @@ fn hash_file_internal(file: &File, algorithm: HashAlgorithm) -> Result<String, S
     }
 }
 
-pub async fn hash_file_async(path: String, algorithm: HashAlgorithm) -> Result<String, String> {
+pub async fn hash_file_async(path: String, algorithm: HashAlgorithm) -> Result<String> {
     tokio::task::spawn_blocking(move || {
         let path_obj = Path::new(&path);
-        let file =
-            File::open(path_obj).map_err(|e| format!("Failed to open file for hashing: {}", e))?;
+        let file = File::open(path_obj).map_err(|e| CopyError::IoWithPath {
+            path: path.clone(),
+            source: e,
+        })?;
         hash_file_internal(&file, algorithm)
     })
     .await
-    .map_err(|e| format!("Blocking task failed: {}", e))?
+    .map_err(CopyError::Join)?
 }
 
-pub fn hash_files_batch_parallel(
-    items: Vec<(String, HashAlgorithm)>,
-) -> Vec<Result<String, String>> {
+pub fn hash_files_batch_parallel(items: Vec<(String, HashAlgorithm)>) -> Vec<Result<String>> {
     use rayon::prelude::*;
     items
         .into_par_iter()
         .map(|(path, algo)| {
             let path_obj = Path::new(&path);
-            let file = File::open(path_obj)
-                .map_err(|e| format!("Failed to open file for hashing: {}", e))?;
+            let file = File::open(path_obj).map_err(|e| CopyError::IoWithPath {
+                path: path.clone(),
+                source: e,
+            })?;
             hash_file_internal(&file, algo)
         })
         .collect()

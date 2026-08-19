@@ -3,8 +3,9 @@ use crate::engine::hasher::{HashAlgorithm, hash_file_async};
 use crate::engine::{
     FileStatus, JobStatus, TransferEngine, TransferFile, TransferJob, copy_file_chunked,
 };
+use crate::errors::{CopyError, Result};
 use crate::store::db::DbManager;
-use std::collections::HashSet;
+use ahash::AHashSet as HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, atomic::Ordering};
 use std::time::{Duration, Instant};
@@ -33,7 +34,7 @@ impl QueueManager {
             engine,
             conflict_manager,
             app_handle,
-            running_jobs: Mutex::new(HashSet::new()),
+            running_jobs: Mutex::new(HashSet::default()),
             notify_run: Arc::new(Notify::new()),
         }
     }
@@ -41,11 +42,15 @@ impl QueueManager {
     pub fn start_worker(self: Arc<Self>) {
         let manager = Arc::clone(&self);
         tauri::async_runtime::spawn(async move {
+            tracing::info!("QueueManager background worker started.");
             loop {
                 // Wait until notified or search for a queued job
                 let queued_jobs = match manager.db.get_active_jobs() {
                     Ok(jobs) => jobs,
-                    Err(_) => Vec::new(),
+                    Err(e) => {
+                        tracing::error!("Failed to fetch active jobs from DB: {}", e);
+                        Vec::new()
+                    }
                 };
 
                 let running = manager.running_jobs.lock().unwrap().clone();
@@ -54,6 +59,11 @@ impl QueueManager {
                     .find(|j| j.status == JobStatus::Queued && !running.contains(&j.id));
 
                 if let Some(mut job) = next_job {
+                    tracing::info!(
+                        "Picked up queued job: {} ({} files)",
+                        job.id,
+                        job.files.len()
+                    );
                     manager.running_jobs.lock().unwrap().insert(job.id);
 
                     // Clean up/init flags for this job
@@ -79,19 +89,28 @@ impl QueueManager {
                         let job_res = manager_clone.run_job(&mut job).await;
 
                         let final_status = match job_res {
-                            Ok(_) => JobStatus::Done,
-                            Err(e) if e == "Operation cancelled" => {
+                            Ok(_) => {
+                                tracing::info!("Job {} completed successfully.", job.id);
+                                JobStatus::Done
+                            }
+                            Err(CopyError::Cancelled) => {
                                 if manager_clone
                                     .engine
                                     .get_or_create_pause_flag(job.id)
                                     .load(std::sync::atomic::Ordering::SeqCst)
                                 {
+                                    tracing::info!("Job {} paused.", job.id);
                                     JobStatus::Paused
                                 } else {
+                                    tracing::info!("Job {} cancelled.", job.id);
                                     JobStatus::Canceled
                                 }
                             }
-                            Err(e) => JobStatus::Error(e),
+                            Err(e) => {
+                                let err_str = e.to_string();
+                                tracing::error!("Job {} finished with error: {}", job.id, err_str);
+                                JobStatus::Error(err_str)
+                            }
                         };
 
                         let now = chrono::Utc::now().timestamp();
@@ -150,7 +169,7 @@ impl QueueManager {
         src_paths: Vec<String>,
         dest_dir: String,
         is_move: bool,
-    ) -> Result<Uuid, String> {
+    ) -> Result<Uuid> {
         let job_id = Uuid::now_v7();
 
         // Check if sources exist
@@ -160,10 +179,14 @@ impl QueueManager {
         for src_str in &src_paths {
             let src_path = Path::new(src_str);
             if !src_path.exists() {
-                return Err(format!("Source path does not exist: {}", src_str));
+                return Err(CopyError::NotFound(src_str.clone()));
             }
 
-            let filename = src_path.file_name().unwrap().to_string_lossy().to_string();
+            let filename = src_path
+                .file_name()
+                .ok_or_else(|| CopyError::Custom(format!("Invalid file name for {}", src_str)))?
+                .to_string_lossy()
+                .to_string();
             let dest_path = Path::new(&dest_dir).join(&filename);
 
             let mut renamed = false;
@@ -202,8 +225,10 @@ impl QueueManager {
             }
 
             if src_path.is_file() {
-                let metadata = std::fs::metadata(src_path)
-                    .map_err(|e| format!("Failed to read metadata for {}: {}", src_str, e))?;
+                let metadata = std::fs::metadata(src_path).map_err(|e| CopyError::IoWithPath {
+                    path: src_str.clone(),
+                    source: e,
+                })?;
                 let file_size = metadata.len();
                 let filename = src_path.file_name().unwrap().to_string_lossy().to_string();
                 let dest_path = Path::new(&dest_dir).join(filename);
@@ -224,9 +249,11 @@ impl QueueManager {
                 let root_dest = Path::new(&dest_dir).join(dirname);
 
                 for entry in jwalk::WalkDir::new(src_path) {
-                    let entry = entry.map_err(|e| format!("jwalk error: {}", e))?;
+                    let entry = entry.map_err(|e| CopyError::Jwalk(e.to_string()))?;
                     let path = entry.path();
-                    let relative_path = path.strip_prefix(src_path).unwrap();
+                    let relative_path = path.strip_prefix(src_path).map_err(|e| {
+                        CopyError::Custom(format!("Path prefix strip error: {}", e))
+                    })?;
                     let dest_path = root_dest.join(relative_path);
 
                     if path.is_file() {
@@ -294,9 +321,7 @@ impl QueueManager {
             finished_at: None,
         };
 
-        self.db
-            .insert_job(&job)
-            .map_err(|e| format!("Database error: {}", e))?;
+        self.db.insert_job(&job)?;
 
         let _ = self
             .app_handle
@@ -306,7 +331,7 @@ impl QueueManager {
         Ok(job_id)
     }
 
-    async fn run_job(&self, job: &mut TransferJob) -> Result<(), String> {
+    async fn run_job(&self, job: &mut TransferJob) -> Result<()> {
         let app_handle = self.app_handle.clone();
 
         // Reload settings
@@ -352,9 +377,8 @@ impl QueueManager {
         // Get fresh files list
         let db_job = self
             .db
-            .get_job(job.id)
-            .map_err(|e| format!("DB Error: {}", e))?
-            .ok_or_else(|| "Job not found in database".to_string())?;
+            .get_job(job.id)?
+            .ok_or_else(|| CopyError::Custom("Job not found in database".to_string()))?;
 
         for file_idx in 0..db_job.files.len() {
             let mut file = db_job.files[file_idx].clone();
@@ -369,7 +393,7 @@ impl QueueManager {
                 .get_or_create_cancel_flag(job.id)
                 .load(std::sync::atomic::Ordering::SeqCst)
             {
-                return Err("Operation cancelled".to_string());
+                return Err(CopyError::Cancelled);
             }
 
             let src_path = Path::new(&file.src);
@@ -464,8 +488,15 @@ impl QueueManager {
 
             // Resolve name conflict
             if dest_path.exists() {
-                let src_meta = std::fs::metadata(src_path).map_err(|e| e.to_string())?;
-                let dest_meta = std::fs::metadata(&dest_path).map_err(|e| e.to_string())?;
+                let src_meta = std::fs::metadata(src_path).map_err(|e| CopyError::IoWithPath {
+                    path: file.src.clone(),
+                    source: e,
+                })?;
+                let dest_meta =
+                    std::fs::metadata(&dest_path).map_err(|e| CopyError::IoWithPath {
+                        path: file.dest.clone(),
+                        source: e,
+                    })?;
 
                 let get_modified_time = |meta: &std::fs::Metadata| -> u64 {
                     meta.modified()
@@ -649,7 +680,8 @@ impl QueueManager {
 
             let last_file_bytes_done = Arc::new(Mutex::new(file.bytes_done));
 
-            let mut copy_res = Err("Initial".to_string());
+            let mut copy_res: Result<(u64, Option<String>)> =
+                Err(CopyError::Custom("Initial".to_string()));
             let mut retries = 0;
             const MAX_RETRIES: usize = 3;
 
@@ -659,7 +691,7 @@ impl QueueManager {
                     .get_or_create_cancel_flag(job.id)
                     .load(Ordering::SeqCst)
                 {
-                    copy_res = Err("Operation cancelled".to_string());
+                    copy_res = Err(CopyError::Cancelled);
                     break;
                 }
 
@@ -759,8 +791,8 @@ impl QueueManager {
                     break;
                 }
 
-                if let Err(ref err_msg) = copy_res {
-                    if err_msg.contains("cancelled") || err_msg.contains("size changed") {
+                if let Err(ref err) = copy_res {
+                    if matches!(err, CopyError::Cancelled | CopyError::SizeChanged { .. }) {
                         break;
                     }
                 }
@@ -870,14 +902,16 @@ impl QueueManager {
                     }
                 }
                 Err(e) => {
-                    file.status = FileStatus::Error(e.clone());
+                    let err_msg = e.to_string();
+                    tracing::error!("File copy failed for {}: {}", file.src, err_msg);
+                    file.status = FileStatus::Error(err_msg.clone());
                     let _ = self.db.update_file_result(
                         job.id,
                         &file.src,
-                        FileStatus::Error(e.clone()),
+                        FileStatus::Error(err_msg.clone()),
                         None,
                         None,
-                        Some(e),
+                        Some(err_msg),
                     );
                 }
             }

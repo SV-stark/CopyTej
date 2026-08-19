@@ -6,11 +6,14 @@ pub enum CopyError {
     NotFound(String),
 
     #[error("I/O error for '{path}': {source}")]
-    Io {
+    IoWithPath {
         path: String,
         #[source]
         source: std::io::Error,
     },
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
 
     #[error("Checksum mismatch for '{path}': expected {expected}, got {actual}")]
     ChecksumMismatch {
@@ -25,8 +28,38 @@ pub enum CopyError {
     #[error("Database error: {0}")]
     Db(#[from] rusqlite::Error),
 
+    #[error("Serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("UUID parse error: {0}")]
+    Uuid(#[from] uuid::Error),
+
+    #[error("Task join error: {0}")]
+    Join(#[from] tokio::task::JoinError),
+
+    #[error("Operation cancelled")]
+    Cancelled,
+
+    #[error("Directory scan error: {0}")]
+    Jwalk(String),
+
+    #[error("Conflict channel error: {0}")]
+    Conflict(String),
+
     #[error("{0}")]
     Custom(String),
 }
 
 pub type Result<T> = std::result::Result<T, CopyError>;
+
+impl From<String> for CopyError {
+    fn from(s: String) -> Self {
+        CopyError::Custom(s)
+    }
+}
+
+impl From<&str> for CopyError {
+    fn from(s: &str) -> Self {
+        CopyError::Custom(s.to_string())
+    }
+}

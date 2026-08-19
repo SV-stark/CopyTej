@@ -244,15 +244,18 @@ pub async fn copy_file_chunked<F>(
     hash_algorithm: Option<hasher::HashAlgorithm>,
     enable_block_cloning: bool,
     progress_callback: F,
-) -> Result<(u64, Option<String>), String>
+) -> crate::errors::Result<(u64, Option<String>)>
 where
     F: Fn(u64) + Send + Sync + 'static,
 {
     // Create destination parent directory if it does not exist
     if let Some(parent) = dest_path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("Failed to create destination directories: {}", e))?;
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            crate::errors::CopyError::IoWithPath {
+                path: parent.to_string_lossy().to_string(),
+                source: e,
+            }
+        })?;
     }
 
     #[cfg(windows)]
@@ -261,10 +264,10 @@ where
             let file_len = src_meta.len();
             if let Some(expected) = expected_size {
                 if expected != file_len {
-                    return Err(format!(
-                        "Source file size changed from {} to {} bytes since the transfer was enqueued. Cannot resume.",
-                        expected, file_len
-                    ));
+                    return Err(crate::errors::CopyError::SizeChanged {
+                        expected,
+                        actual: file_len,
+                    });
                 }
             }
             if let (Ok(src_std_file), Ok(dest_std_file)) = (
@@ -276,6 +279,7 @@ where
                     .open(dest_path),
             ) {
                 if try_block_clone(&src_std_file, &dest_std_file, file_len) {
+                    tracing::info!("ReFS block clone succeeded for {:?}", dest_path);
                     progress_callback(file_len);
 
                     let src_hash = match hash_algorithm {
@@ -315,23 +319,31 @@ where
         }
     }
 
-    let mut src_file = File::open(src_path)
-        .await
-        .map_err(|e| format!("Failed to open source file: {}", e))?;
+    let mut src_file =
+        File::open(src_path)
+            .await
+            .map_err(|e| crate::errors::CopyError::IoWithPath {
+                path: src_path.to_string_lossy().to_string(),
+                source: e,
+            })?;
 
-    let file_metadata = src_file
-        .metadata()
-        .await
-        .map_err(|e| format!("Failed to read source file metadata: {}", e))?;
+    let file_metadata =
+        src_file
+            .metadata()
+            .await
+            .map_err(|e| crate::errors::CopyError::IoWithPath {
+                path: src_path.to_string_lossy().to_string(),
+                source: e,
+            })?;
     let file_len = file_metadata.len();
 
     // Verify source file size has not changed since the job was enqueued (especially on resume)
     if let Some(expected) = expected_size {
         if expected != file_len {
-            return Err(format!(
-                "Source file size changed from {} to {} bytes since the transfer was enqueued. Cannot resume.",
-                expected, file_len
-            ));
+            return Err(crate::errors::CopyError::SizeChanged {
+                expected,
+                actual: file_len,
+            });
         }
     }
 
@@ -341,18 +353,27 @@ where
         .truncate(start_offset == 0)
         .open(dest_path)
         .await
-        .map_err(|e| format!("Failed to open/create destination file: {}", e))?;
+        .map_err(|e| crate::errors::CopyError::IoWithPath {
+            path: dest_path.to_string_lossy().to_string(),
+            source: e,
+        })?;
 
     // Seek if we are resuming
     if start_offset > 0 && start_offset < file_len {
         src_file
             .seek(SeekFrom::Start(start_offset))
             .await
-            .map_err(|e| format!("Failed to seek source: {}", e))?;
+            .map_err(|e| crate::errors::CopyError::IoWithPath {
+                path: src_path.to_string_lossy().to_string(),
+                source: e,
+            })?;
         dest_file
             .seek(SeekFrom::Start(start_offset))
             .await
-            .map_err(|e| format!("Failed to seek destination: {}", e))?;
+            .map_err(|e| crate::errors::CopyError::IoWithPath {
+                path: dest_path.to_string_lossy().to_string(),
+                source: e,
+            })?;
     }
 
     let buffer_size = get_adaptive_buffer_size(file_len);
@@ -400,16 +421,17 @@ where
     let mut reader_src_file = src_file;
     let reader_cancel_flag = Arc::clone(&cancel_flag);
     let reader_pause_flag = Arc::clone(&pause_flag);
+    let reader_src_path_str = src_path.to_string_lossy().to_string();
 
     let read_task = tokio::spawn(async move {
         let mut read_bytes_copied = start_offset;
         while read_bytes_copied < file_len {
             if reader_cancel_flag.load(Ordering::SeqCst) {
-                return Err("Operation cancelled".to_string());
+                return Err(crate::errors::CopyError::Cancelled);
             }
             while reader_pause_flag.load(Ordering::SeqCst) {
                 if reader_cancel_flag.load(Ordering::SeqCst) {
-                    return Err("Operation cancelled".to_string());
+                    return Err(crate::errors::CopyError::Cancelled);
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -424,7 +446,12 @@ where
                         break;
                     }
                 }
-                Err(e) => return Err(format!("Read error: {}", e)),
+                Err(e) => {
+                    return Err(crate::errors::CopyError::IoWithPath {
+                        path: reader_src_path_str,
+                        source: e,
+                    });
+                }
             }
         }
         Ok(())
@@ -432,18 +459,21 @@ where
 
     while let Some(chunk) = rx.recv().await {
         if cancel_flag.load(Ordering::SeqCst) {
-            return Err("Operation cancelled".to_string());
+            return Err(crate::errors::CopyError::Cancelled);
         }
 
         dest_file
             .write_all(&chunk)
             .await
-            .map_err(|e| format!("Write error: {}", e))?;
+            .map_err(|e| crate::errors::CopyError::IoWithPath {
+                path: dest_path.to_string_lossy().to_string(),
+                source: e,
+            })?;
 
         let read_bytes = chunk.len();
         if read_bytes > 0 {
             if let Some(ref mut hasher) = blake3_hasher {
-                hasher.update(&chunk);
+                hasher.update_rayon(&chunk);
             }
             if let Some(ref mut hasher) = xxhash_hasher {
                 hasher.update(&chunk);
@@ -467,7 +497,7 @@ where
     match read_task.await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return Err(e),
-        Err(e) => return Err(format!("Reader task panicked: {}", e)),
+        Err(e) => return Err(crate::errors::CopyError::Join(e)),
     }
 
     // Finalize hash
@@ -488,7 +518,10 @@ where
     dest_file
         .flush()
         .await
-        .map_err(|e| format!("Failed to flush destination file: {}", e))?;
+        .map_err(|e| crate::errors::CopyError::IoWithPath {
+            path: dest_path.to_string_lossy().to_string(),
+            source: e,
+        })?;
 
     // Try copy timestamps (Creation, Last Access, Last Modified)
     let mut times = std::fs::FileTimes::new();

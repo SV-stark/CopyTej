@@ -26,7 +26,7 @@ pub fn start_pipe_server(queue_manager: Arc<QueueManager>) {
             let mut server = match server_result {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("Failed to create named pipe server: {}", e);
+                    tracing::error!("Failed to create named pipe server: {}", e);
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     continue;
                 }
@@ -50,7 +50,7 @@ pub fn start_pipe_server(queue_manager: Arc<QueueManager>) {
                     }
 
                     if let Ok(job_spec) = serde_json::from_slice::<PipeJobSpec>(&buffer) {
-                        println!("Received job from pipe: {:?}", job_spec);
+                        tracing::info!("Received job from named pipe: {:?}", job_spec);
                         if job_spec.dest_dir.is_empty() {
                             use tauri::Emitter;
                             let _ = q_manager.app_handle.emit(
