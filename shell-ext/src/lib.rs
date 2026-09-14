@@ -1,6 +1,8 @@
 use windows::Win32::Foundation::HINSTANCE;
 use windows::core::HRESULT;
 
+// SAFETY: DllMain is called by the OS loader during process/thread attachment.
+// It performs no operations and returns true to signal successful load.
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
 pub extern "system" fn DllMain(
@@ -11,6 +13,8 @@ pub extern "system" fn DllMain(
     true
 }
 
+// SAFETY: DllGetClassObject is called by Windows COM loader to retrieve class factory.
+// It safely returns E_NOINTERFACE without dereferencing parameters.
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
 pub extern "system" fn DllGetClassObject(
@@ -21,6 +25,8 @@ pub extern "system" fn DllGetClassObject(
     HRESULT(-2147467262) // E_NOINTERFACE
 }
 
+// SAFETY: DllCanUnloadNow is called by Windows COM runtime to check if DLL can be unloaded.
+// It performs no side effects and returns S_FALSE to indicate the DLL should stay loaded.
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {

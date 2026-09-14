@@ -207,7 +207,7 @@ pub async fn register_explorer_context_menu() -> Result<(), String> {
         let reg_cmd_file = r"HKCU\Software\Classes\*\shell\CopyTej\command";
 
         let file_menu_cmd = std::process::Command::new("reg")
-            .args(&[
+            .args([
                 "add",
                 reg_shell_file,
                 "/ve",
@@ -224,7 +224,7 @@ pub async fn register_explorer_context_menu() -> Result<(), String> {
         }
 
         let file_exe_cmd = std::process::Command::new("reg")
-            .args(&[
+            .args([
                 "add",
                 reg_cmd_file,
                 "/ve",
@@ -245,7 +245,7 @@ pub async fn register_explorer_context_menu() -> Result<(), String> {
         let reg_cmd_dir = r"HKCU\Software\Classes\Directory\shell\CopyTej\command";
 
         let dir_menu_cmd = std::process::Command::new("reg")
-            .args(&[
+            .args([
                 "add",
                 reg_shell_dir,
                 "/ve",
@@ -262,7 +262,7 @@ pub async fn register_explorer_context_menu() -> Result<(), String> {
         }
 
         let dir_exe_cmd = std::process::Command::new("reg")
-            .args(&[
+            .args([
                 "add",
                 reg_cmd_dir,
                 "/ve",
@@ -294,11 +294,11 @@ pub async fn unregister_explorer_context_menu() -> Result<(), String> {
         let reg_shell_dir = r"HKCU\Software\Classes\Directory\shell\CopyTej";
 
         let _ = std::process::Command::new("reg")
-            .args(&["delete", reg_shell_file, "/f"])
+            .args(["delete", reg_shell_file, "/f"])
             .output();
 
         let _ = std::process::Command::new("reg")
-            .args(&["delete", reg_shell_dir, "/f"])
+            .args(["delete", reg_shell_dir, "/f"])
             .output();
 
         Ok(())
@@ -361,7 +361,7 @@ pub async fn export_job_report(
     let file_path_opt = app
         .dialog()
         .file()
-        .set_file_name(&format!("copytej_report_{}.{}", job_id, ext))
+        .set_file_name(format!("copytej_report_{}.{}", job_id, ext))
         .blocking_save_file();
 
     if let Some(file_path) = file_path_opt {

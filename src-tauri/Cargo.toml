@@ -1,6 +1,6 @@
 [package]
 name = "copytej-app"
-version = "0.4.5"
+version = "0.4.6"
 description = "CopyTej — Modern TeraCopy Replacement"
 authors = ["CopyTej Authors"]
 edition = "2024"

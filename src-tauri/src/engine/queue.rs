@@ -54,6 +54,12 @@ impl QueueManager {
                 };
 
                 let running = manager.running_jobs.lock().unwrap().clone();
+                // Sequential queue processing: wait for current running transfer to finish
+                if !running.is_empty() {
+                    manager.notify_run.notified().await;
+                    continue;
+                }
+
                 let next_job = queued_jobs
                     .into_iter()
                     .find(|j| j.status == JobStatus::Queued && !running.contains(&j.id));
@@ -125,23 +131,23 @@ impl QueueManager {
                         );
 
                         // Trigger completion notification if the job succeeded
-                        if let JobStatus::Done = final_status {
-                            if let Ok(Some(loaded_job)) = manager_clone.db.get_job(job.id) {
-                                use tauri_plugin_notification::NotificationExt;
-                                let title = "Transfer Completed".to_string();
-                                let body = format!(
-                                    "Successfully copied {} items to {}",
-                                    loaded_job.files.len(),
-                                    loaded_job.dest_dir
-                                );
-                                let _ = manager_clone
-                                    .app_handle
-                                    .notification()
-                                    .builder()
-                                    .title(title)
-                                    .body(body)
-                                    .show();
-                            }
+                        if let JobStatus::Done = final_status
+                            && let Ok(Some(loaded_job)) = manager_clone.db.get_job(job.id)
+                        {
+                            use tauri_plugin_notification::NotificationExt;
+                            let title = "Transfer Completed".to_string();
+                            let body = format!(
+                                "Successfully copied {} items to {}",
+                                loaded_job.files.len(),
+                                loaded_job.dest_dir
+                            );
+                            let _ = manager_clone
+                                .app_handle
+                                .notification()
+                                .builder()
+                                .title(title)
+                                .body(body)
+                                .show();
                         }
 
                         manager_clone.running_jobs.lock().unwrap().remove(&job.id);
@@ -171,140 +177,158 @@ impl QueueManager {
         is_move: bool,
     ) -> Result<Uuid> {
         let job_id = Uuid::now_v7();
+        let src_paths_clone = src_paths.clone();
+        let dest_dir_clone = dest_dir.clone();
 
-        // Check if sources exist
-        let mut files = Vec::new();
-        let mut bytes_total = 0u64;
+        // Perform directory scanning, file discovery, and disk space interrogation
+        // on a dedicated blocking thread to avoid freezing Tokio runtime workers.
+        let (files, bytes_total) =
+            tokio::task::spawn_blocking(move || -> Result<(Vec<TransferFile>, u64)> {
+                let mut files = Vec::new();
+                let mut bytes_total = 0u64;
 
-        for src_str in &src_paths {
-            let src_path = Path::new(src_str);
-            if !src_path.exists() {
-                return Err(CopyError::NotFound(src_str.clone()));
-            }
-
-            let filename = src_path
-                .file_name()
-                .ok_or_else(|| CopyError::Custom(format!("Invalid file name for {}", src_str)))?
-                .to_string_lossy()
-                .to_string();
-            let dest_path = Path::new(&dest_dir).join(&filename);
-
-            let mut renamed = false;
-            if is_move {
-                let p1_abs =
-                    dunce::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
-                let dest_path_parent = Path::new(&dest_dir);
-                let p2_abs = dunce::canonicalize(dest_path_parent)
-                    .unwrap_or_else(|_| dest_path_parent.to_path_buf());
-                let p1_root = p1_abs.components().next();
-                let p2_root = p2_abs.components().next();
-                let same_volume = p1_root.is_some() && p1_root == p2_root;
-
-                if same_volume {
-                    if let Some(parent) = dest_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
+                for src_str in &src_paths_clone {
+                    let src_path = Path::new(src_str);
+                    if !src_path.exists() {
+                        return Err(CopyError::NotFound(src_str.clone()));
                     }
-                    if std::fs::rename(src_path, &dest_path).is_ok() {
-                        renamed = true;
+
+                    let filename = src_path
+                        .file_name()
+                        .ok_or_else(|| {
+                            CopyError::Custom(format!("Invalid file name for {}", src_str))
+                        })?
+                        .to_string_lossy()
+                        .to_string();
+                    let dest_path = Path::new(&dest_dir_clone).join(&filename);
+
+                    let mut renamed = false;
+                    if is_move {
+                        let p1_abs = dunce::canonicalize(src_path)
+                            .unwrap_or_else(|_| src_path.to_path_buf());
+                        let dest_path_parent = Path::new(&dest_dir_clone);
+                        let p2_abs = dunce::canonicalize(dest_path_parent)
+                            .unwrap_or_else(|_| dest_path_parent.to_path_buf());
+                        let p1_root = p1_abs.components().next();
+                        let p2_root = p2_abs.components().next();
+                        let same_volume = p1_root.is_some() && p1_root == p2_root;
+
+                        if same_volume {
+                            if let Some(parent) = dest_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            if std::fs::rename(src_path, &dest_path).is_ok() {
+                                renamed = true;
+                                files.push(TransferFile {
+                                    src: src_str.clone(),
+                                    dest: dest_path.to_string_lossy().to_string(),
+                                    bytes_total: 0,
+                                    bytes_done: 0,
+                                    status: FileStatus::Done,
+                                    hash_src: None,
+                                    hash_dest: None,
+                                    error: None,
+                                });
+                            }
+                        }
+                    }
+
+                    if renamed {
+                        continue;
+                    }
+
+                    if src_path.is_file() {
+                        let metadata =
+                            std::fs::metadata(src_path).map_err(|e| CopyError::IoWithPath {
+                                path: src_str.clone(),
+                                source: e,
+                            })?;
+                        let file_size = metadata.len();
+                        let filename = src_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "unnamed".to_string());
+                        let dest_path = Path::new(&dest_dir_clone).join(filename);
+
                         files.push(TransferFile {
                             src: src_str.clone(),
                             dest: dest_path.to_string_lossy().to_string(),
-                            bytes_total: 0,
-                            bytes_done: 0,
-                            status: FileStatus::Done,
-                            hash_src: None,
-                            hash_dest: None,
-                            error: None,
-                        });
-                    }
-                }
-            }
-
-            if renamed {
-                continue;
-            }
-
-            if src_path.is_file() {
-                let metadata = std::fs::metadata(src_path).map_err(|e| CopyError::IoWithPath {
-                    path: src_str.clone(),
-                    source: e,
-                })?;
-                let file_size = metadata.len();
-                let filename = src_path.file_name().unwrap().to_string_lossy().to_string();
-                let dest_path = Path::new(&dest_dir).join(filename);
-
-                files.push(TransferFile {
-                    src: src_str.clone(),
-                    dest: dest_path.to_string_lossy().to_string(),
-                    bytes_total: file_size,
-                    bytes_done: 0,
-                    status: FileStatus::Queued,
-                    hash_src: None,
-                    hash_dest: None,
-                    error: None,
-                });
-                bytes_total += file_size;
-            } else if src_path.is_dir() {
-                let dirname = src_path.file_name().unwrap().to_string_lossy().to_string();
-                let root_dest = Path::new(&dest_dir).join(dirname);
-
-                for entry in jwalk::WalkDir::new(src_path) {
-                    let entry = entry.map_err(|e| CopyError::Jwalk(e.to_string()))?;
-                    let path = entry.path();
-                    let relative_path = path.strip_prefix(src_path).map_err(|e| {
-                        CopyError::Custom(format!("Path prefix strip error: {}", e))
-                    })?;
-                    let dest_path = root_dest.join(relative_path);
-
-                    if path.is_file() {
-                        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                        files.push(TransferFile {
-                            src: path.to_string_lossy().to_string(),
-                            dest: dest_path.to_string_lossy().to_string(),
-                            bytes_total: size,
+                            bytes_total: file_size,
                             bytes_done: 0,
                             status: FileStatus::Queued,
                             hash_src: None,
                             hash_dest: None,
                             error: None,
                         });
-                        bytes_total += size;
-                    } else if path.is_dir() {
-                        // Recreate directory as 0-byte transfer task
-                        files.push(TransferFile {
-                            src: path.to_string_lossy().to_string(),
-                            dest: dest_path.to_string_lossy().to_string(),
-                            bytes_total: 0,
-                            bytes_done: 0,
-                            status: FileStatus::Queued,
-                            hash_src: None,
-                            hash_dest: None,
-                            error: None,
-                        });
+                        bytes_total += file_size;
+                    } else if src_path.is_dir() {
+                        let dirname = src_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "root".to_string());
+                        let root_dest = Path::new(&dest_dir_clone).join(dirname);
+
+                        for entry in jwalk::WalkDir::new(src_path) {
+                            let entry = entry.map_err(|e| CopyError::Jwalk(e.to_string()))?;
+                            let path = entry.path();
+                            let relative_path = path.strip_prefix(src_path).map_err(|e| {
+                                CopyError::Custom(format!("Path prefix strip error: {}", e))
+                            })?;
+                            let dest_path = root_dest.join(relative_path);
+
+                            if path.is_file() {
+                                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                                files.push(TransferFile {
+                                    src: path.to_string_lossy().to_string(),
+                                    dest: dest_path.to_string_lossy().to_string(),
+                                    bytes_total: size,
+                                    bytes_done: 0,
+                                    status: FileStatus::Queued,
+                                    hash_src: None,
+                                    hash_dest: None,
+                                    error: None,
+                                });
+                                bytes_total += size;
+                            } else if path.is_dir() {
+                                // Recreate directory as 0-byte transfer task
+                                files.push(TransferFile {
+                                    src: path.to_string_lossy().to_string(),
+                                    dest: dest_path.to_string_lossy().to_string(),
+                                    bytes_total: 0,
+                                    bytes_done: 0,
+                                    status: FileStatus::Queued,
+                                    hash_src: None,
+                                    hash_dest: None,
+                                    error: None,
+                                });
+                            }
+                        }
                     }
                 }
-            }
-        }
 
-        // Verify available disk space on destination volume using sysinfo
-        if let Ok(dest_canonical) = dunce::canonicalize(&dest_dir)
-            .or_else(|_| Ok::<_, std::io::Error>(Path::new(&dest_dir).to_path_buf()))
-        {
-            let disks = sysinfo::Disks::new_with_refreshed_list();
-            if let Some(disk) = disks
-                .iter()
-                .find(|d| dest_canonical.starts_with(d.mount_point()))
-            {
-                if disk.available_space() < bytes_total {
-                    tracing::warn!(
-                        "Low disk space warning for {}: required {}, available {}",
-                        disk.mount_point().to_string_lossy(),
-                        bytes_total,
-                        disk.available_space()
-                    );
+                // Verify available disk space on destination volume using sysinfo
+                if let Ok(dest_canonical) = dunce::canonicalize(&dest_dir_clone)
+                    .or_else(|_| Ok::<_, std::io::Error>(Path::new(&dest_dir_clone).to_path_buf()))
+                {
+                    let disks = sysinfo::Disks::new_with_refreshed_list();
+                    if let Some(disk) = disks
+                        .iter()
+                        .find(|d| dest_canonical.starts_with(d.mount_point()))
+                        && disk.available_space() < bytes_total
+                    {
+                        tracing::warn!(
+                            "Low disk space warning for {}: required {}, available {}",
+                            disk.mount_point().to_string_lossy(),
+                            bytes_total,
+                            disk.available_space()
+                        );
+                    }
                 }
-            }
-        }
+
+                Ok((files, bytes_total))
+            })
+            .await
+            .map_err(CopyError::Join)??;
 
         let now = chrono::Utc::now().timestamp();
         let job = TransferJob {
@@ -622,12 +646,15 @@ impl QueueManager {
                     ConflictResolution::Rename | ConflictResolution::RenameAll => {
                         // Find unique name
                         let mut counter = 1;
-                        let stem = dest_path.file_stem().unwrap().to_string_lossy().to_string();
+                        let stem = dest_path
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "file".to_string());
                         let ext = dest_path
                             .extension()
                             .map(|e| e.to_string_lossy().to_string())
                             .unwrap_or_default();
-                        let parent = dest_path.parent().unwrap();
+                        let parent = dest_path.parent().unwrap_or(Path::new("."));
 
                         loop {
                             let new_name = if ext.is_empty() {
@@ -667,6 +694,7 @@ impl QueueManager {
                 last_bytes_done: u64,
                 last_speed_calc: Instant,
                 last_emit: Instant,
+                last_file_emit: Instant,
                 speed_bps: u64,
             }
 
@@ -675,6 +703,7 @@ impl QueueManager {
                 last_bytes_done: overall_bytes_done,
                 last_speed_calc: Instant::now(),
                 last_emit: Instant::now(),
+                last_file_emit: Instant::now(),
                 speed_bps: job.speed_bps,
             }));
 
@@ -728,31 +757,44 @@ impl QueueManager {
                         let db_ref = Arc::clone(&self.db);
                         let app_emitter = app_handle.clone();
                         let file_src = file.src.clone();
+                        let file_total = file.bytes_total;
                         move |chunk_size| {
                             let mut file_bytes = last_file_bytes_done_cb.lock().unwrap();
                             *file_bytes += chunk_size;
-                            let _ = db_ref.update_file_progress(
-                                job_id,
-                                &file_src,
-                                *file_bytes,
-                                FileStatus::Copying,
-                            );
+                            let current_file_bytes = *file_bytes;
 
-                            let _ = app_emitter.emit(
-                                "transfer://file-progress",
-                                (job_id.to_string(), file_src.clone(), *file_bytes),
-                            );
-
+                            let now = Instant::now();
                             let mut state = progress_state_cb.lock().unwrap();
                             state.overall_bytes_done += chunk_size;
 
-                            let now = Instant::now();
+                            // Throttle file progress updates and DB writes (every 200ms or on completion)
+                            if now.duration_since(state.last_file_emit) > Duration::from_millis(200)
+                                || current_file_bytes >= file_total
+                            {
+                                let _ = db_ref.update_file_progress(
+                                    job_id,
+                                    &file_src,
+                                    current_file_bytes,
+                                    FileStatus::Copying,
+                                );
+
+                                let _ = app_emitter.emit(
+                                    "transfer://file-progress",
+                                    (job_id.to_string(), file_src.clone(), current_file_bytes),
+                                );
+                                state.last_file_emit = now;
+                            }
+
                             let elapsed_speed = state.last_speed_calc.elapsed().as_secs_f64();
                             if elapsed_speed > 0.5 {
                                 let copied_diff = state
                                     .overall_bytes_done
                                     .saturating_sub(state.last_bytes_done);
-                                let inst_speed = (copied_diff as f64 / elapsed_speed) as u64;
+                                let inst_speed = if elapsed_speed > 0.0 {
+                                    (copied_diff as f64 / elapsed_speed) as u64
+                                } else {
+                                    0
+                                };
                                 if state.speed_bps == 0 {
                                     state.speed_bps = inst_speed;
                                 } else {
@@ -791,10 +833,10 @@ impl QueueManager {
                     break;
                 }
 
-                if let Err(ref err) = copy_res {
-                    if matches!(err, CopyError::Cancelled | CopyError::SizeChanged { .. }) {
-                        break;
-                    }
+                if let Err(ref err) = copy_res
+                    && matches!(err, CopyError::Cancelled | CopyError::SizeChanged { .. })
+                {
+                    break;
                 }
 
                 retries += 1;

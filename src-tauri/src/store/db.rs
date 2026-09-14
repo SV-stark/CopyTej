@@ -100,7 +100,7 @@ impl DbManager {
                 src_paths_json,
                 job.dest_dir,
                 if job.is_move { 1 } else { 0 },
-                serde_json::to_string(&job.status).unwrap(),
+                serde_json::to_string(&job.status).unwrap_or_else(|_| "\"Queued\"".to_string()),
                 job.bytes_total as i64,
                 job.bytes_done as i64,
                 job.speed_bps as i64,
@@ -120,7 +120,8 @@ impl DbManager {
                     file.dest,
                     file.bytes_total as i64,
                     file.bytes_done as i64,
-                    serde_json::to_string(&file.status).unwrap(),
+                    serde_json::to_string(&file.status)
+                        .unwrap_or_else(|_| "\"Queued\"".to_string()),
                     file.hash_src,
                     file.hash_dest,
                     file.error,
@@ -147,7 +148,7 @@ impl DbManager {
         finished_at: Option<i64>,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        let status_str = serde_json::to_string(&status).unwrap();
+        let status_str = serde_json::to_string(&status).unwrap_or_else(|_| "\"Error\"".to_string());
         conn.execute(
             "UPDATE transfers SET status = ?1, finished_at = ?2 WHERE id = ?3",
             params![status_str, finished_at, id.to_string()],
@@ -163,7 +164,8 @@ impl DbManager {
         status: FileStatus,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        let status_str = serde_json::to_string(&status).unwrap();
+        let status_str =
+            serde_json::to_string(&status).unwrap_or_else(|_| "\"Copying\"".to_string());
         conn.execute(
             "UPDATE transfer_files SET bytes_done = ?1, status = ?2 WHERE job_id = ?3 AND src = ?4",
             params![bytes_done as i64, status_str, job_id.to_string(), src],
@@ -181,7 +183,7 @@ impl DbManager {
         error: Option<String>,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        let status_str = serde_json::to_string(&status).unwrap();
+        let status_str = serde_json::to_string(&status).unwrap_or_else(|_| "\"Done\"".to_string());
         conn.execute(
             "UPDATE transfer_files SET status = ?1, hash_src = ?2, hash_dest = ?3, error = ?4 WHERE job_id = ?5 AND src = ?6",
             params![status_str, hash_src, hash_dest, error, job_id.to_string(), src],
@@ -234,10 +236,8 @@ impl DbManager {
                     })
                 })?;
 
-                for file_res in files_iter {
-                    if let Ok(file) = file_res {
-                        job.files.push(file);
-                    }
+                for file in files_iter.flatten() {
+                    job.files.push(file);
                 }
                 Ok(Some(job))
             }
@@ -252,12 +252,12 @@ impl DbManager {
             let mut stmt = conn.prepare("SELECT id FROM transfers WHERE status IN ('\"Queued\"', '\"Running\"', '\"Paused\"')")?;
             let id_iter = stmt.query_map([], |row| {
                 let id_str: String = row.get(0)?;
-                Ok(Uuid::parse_str(&id_str).unwrap())
+                Ok(id_str)
             })?;
 
             let mut ids = Vec::new();
-            for id_res in id_iter {
-                if let Ok(id) = id_res {
+            for id_res in id_iter.flatten() {
+                if let Ok(id) = Uuid::parse_str(&id_res) {
                     ids.push(id);
                 }
             }
@@ -290,12 +290,12 @@ impl DbManager {
             conn.prepare("SELECT id FROM transfers ORDER BY started_at DESC LIMIT ?1 OFFSET ?2")?;
         let id_iter = stmt.query_map(params![limit, offset], |row| {
             let id_str: String = row.get(0)?;
-            Ok(Uuid::parse_str(&id_str).unwrap())
+            Ok(id_str)
         })?;
 
         let mut ids = Vec::new();
-        for id_res in id_iter {
-            if let Ok(id) = id_res {
+        for id_res in id_iter.flatten() {
+            if let Ok(id) = Uuid::parse_str(&id_res) {
                 ids.push(id);
             }
         }
@@ -429,10 +429,7 @@ mod tests {
         assert_eq!(retrieved2.bytes_done, 500);
         assert_eq!(retrieved2.speed_bps, 100);
         assert_eq!(retrieved2.files[0].bytes_done, 500);
-        assert_eq!(
-            matches!(retrieved2.files[0].status, FileStatus::Copying),
-            true
-        );
+        assert!(matches!(retrieved2.files[0].status, FileStatus::Copying));
 
         db.update_file_result(
             job_id,

@@ -16,35 +16,38 @@ pub enum HashAlgorithm {
 
 fn hash_file_internal(file: &File, algorithm: HashAlgorithm) -> Result<String> {
     // Try zero-copy memory mapping for files > 64 KB
-    if let Ok(metadata) = file.metadata() {
-        if metadata.len() > 64 * 1024 {
-            if let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(file) } {
-                return match algorithm {
-                    HashAlgorithm::Blake3 => {
-                        // Multi-threaded BLAKE3 tree-hashing accelerated via Rayon
-                        let mut hasher = blake3::Hasher::new();
-                        hasher.update_rayon(&mmap);
-                        Ok(hasher.finalize().to_hex().to_string())
-                    }
-                    HashAlgorithm::XxHash3 => {
-                        let hash = xxhash_rust::xxh3::xxh3_64(&mmap);
-                        Ok(format!("{:016x}", hash))
-                    }
-                    HashAlgorithm::Crc32 => {
-                        let hash = crc32fast::hash(&mmap);
-                        Ok(format!("{:08x}", hash))
-                    }
-                    HashAlgorithm::Md5 => {
-                        let hash = md5::compute(&mmap);
-                        Ok(format!("{:x}", hash))
-                    }
-                    HashAlgorithm::Sha256 => {
-                        let mut hasher = sha2::Sha256::new();
-                        hasher.update(&mmap);
-                        Ok(format!("{:x}", hasher.finalize()))
-                    }
-                };
-            }
+    if let Ok(metadata) = file.metadata()
+        && metadata.len() > 64 * 1024
+    {
+        // SAFETY: `file` is an open readable file handle, its length has been checked
+        // to be non-zero (> 64 KB), and we create a read-only memory map solely for computing
+        // cryptographic checksums over immutable data.
+        if let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(file) } {
+            return match algorithm {
+                HashAlgorithm::Blake3 => {
+                    // Multi-threaded BLAKE3 tree-hashing accelerated via Rayon
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.update_rayon(&mmap);
+                    Ok(hasher.finalize().to_hex().to_string())
+                }
+                HashAlgorithm::XxHash3 => {
+                    let hash = xxhash_rust::xxh3::xxh3_64(&mmap);
+                    Ok(format!("{:016x}", hash))
+                }
+                HashAlgorithm::Crc32 => {
+                    let hash = crc32fast::hash(&mmap);
+                    Ok(format!("{:08x}", hash))
+                }
+                HashAlgorithm::Md5 => {
+                    let hash = md5::compute(&mmap);
+                    Ok(format!("{:x}", hash))
+                }
+                HashAlgorithm::Sha256 => {
+                    let mut hasher = sha2::Sha256::new();
+                    hasher.update(&mmap);
+                    Ok(format!("{:x}", hasher.finalize()))
+                }
+            };
         }
     }
 

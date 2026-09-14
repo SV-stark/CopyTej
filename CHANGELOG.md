@@ -4,6 +4,21 @@ All notable changes to the CopyTej project will be documented in this file. This
 
 ---
 
+## [0.4.6] - 2026-09-15
+
+### Performance & Memory Optimizations
+* **Channel Buffer Recycling:** Implemented bounded channel-based buffer pooling (`tx_recycle` / `rx_recycle`) in the double-buffered streaming copy pipeline, eliminating repetitive per-chunk heap allocations during large file transfers.
+* **Throttled SQLite & IPC Updates:** Rate-limited file progress database updates (`update_file_progress`) and Tauri IPC emissions (`transfer://file-progress`) to 200 ms intervals and upon completion, eliminating lock contention and webview message saturation on high-throughput NVMe drives.
+* **Non-Blocking Queue Ingestion:** Wrapped recursive directory scanning (`jwalk::WalkDir`), disk space checks, and filesystem metadata inspection in `tokio::task::spawn_blocking` to prevent blocking the async Tokio runtime during job addition.
+* **Sequential Queue Processing:** Enforced sequential transfer processing in the queue manager to avoid simultaneous I/O contention and disk thrashing.
+
+### Safety & Code Hardening
+* **Rust 2024 Hardening & Panic Elimination:** Removed unsafe `.unwrap()` calls in database UUID parsing, status serialization, and path stem/parent resolution.
+* **Unsafe Code Documentation:** Added strict `// SAFETY:` rationale comments across all Windows FFI routines (`SetFileAttributesW`, `DeviceIoControl`) and memory-mapped file operations.
+* **Clippy Cleanliness:** Resolved all Clippy warnings across the workspace, including collapsed `if let` chains, manual flatten iterators, and implemented `Default` for `TransferEngine` and `ConflictManager`.
+
+---
+
 ## [0.4.0] - 2026-07-22
 
 ### Added

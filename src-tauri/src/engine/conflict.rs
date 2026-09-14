@@ -35,6 +35,12 @@ pub struct ConflictManager {
     job_resolutions: Mutex<HashMap<String, ConflictResolution>>,
 }
 
+impl Default for ConflictManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ConflictManager {
     pub fn new() -> Self {
         Self {
@@ -58,6 +64,7 @@ impl ConflictManager {
         resolutions.remove(job_id);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn ask_user<F>(
         &self,
         job_id: String,

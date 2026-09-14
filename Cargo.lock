@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "copytej-app"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "ahash",
  "blake3",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "copytej-shell"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "serde",
  "serde_json",

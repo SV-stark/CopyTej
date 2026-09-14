@@ -74,13 +74,12 @@ pub async fn try_send_to_pipe(spec: PipeJobSpec) -> bool {
     use tokio::net::windows::named_pipe::ClientOptions;
 
     let pipe_name = r"\\.\pipe\CopyTej";
-    if let Ok(mut client) = ClientOptions::new().open(pipe_name) {
-        if let Ok(payload) = serde_json::to_vec(&spec) {
-            if client.write_all(&payload).await.is_ok() {
-                let _ = client.flush().await;
-                return true;
-            }
-        }
+    if let Ok(mut client) = ClientOptions::new().open(pipe_name)
+        && let Ok(payload) = serde_json::to_vec(&spec)
+        && client.write_all(&payload).await.is_ok()
+    {
+        let _ = client.flush().await;
+        return true;
     }
     false
 }

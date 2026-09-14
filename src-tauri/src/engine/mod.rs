@@ -125,6 +125,12 @@ pub struct TransferEngine {
     pub rate_limiter: Arc<GlobalRateLimiter>,
 }
 
+impl Default for TransferEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TransferEngine {
     pub fn new() -> Self {
         let limit_kbps = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -197,6 +203,8 @@ fn set_win32_attributes(path: &Path, attrs: u32) {
         .chain(std::iter::once(0))
         .collect();
 
+    // SAFETY: `wide_path` is guaranteed to be a null-terminated UTF-16 wide string
+    // valid for the duration of the call, and SetFileAttributesW does not retain the pointer.
     unsafe {
         let _ = SetFileAttributesW(PCWSTR(wide_path.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attrs));
     }
@@ -217,6 +225,9 @@ fn try_block_clone(src_file: &std::fs::File, dest_file: &std::fs::File, len: u64
     };
 
     let mut bytes_returned = 0u32;
+    // SAFETY: `src_file` and `dest_file` are valid open OS file handles. `DUPLICATE_EXTENTS_DATA`
+    // is properly laid out in memory with the correct byte size passed, and DeviceIoControl
+    // operates on the open handle without violating memory safety.
     unsafe {
         DeviceIoControl(
             HANDLE(dest_file.as_raw_handle() as _),
@@ -416,8 +427,13 @@ where
         None
     };
 
-    // Tokio Channel Double-Buffering
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    // Tokio Channel Double-Buffering with Buffer Pooling (zero allocations per chunk)
+    let (tx_data, mut rx_data) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let (tx_recycle, mut rx_recycle) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    for _ in 0..4 {
+        let _ = tx_recycle.try_send(vec![0u8; buffer_size]);
+    }
+
     let mut reader_src_file = src_file;
     let reader_cancel_flag = Arc::clone(&cancel_flag);
     let reader_pause_flag = Arc::clone(&pause_flag);
@@ -437,12 +453,18 @@ where
             }
 
             let to_read = std::cmp::min(buffer_size as u64, file_len - read_bytes_copied) as usize;
-            let mut read_buf = vec![0u8; to_read];
+            let mut read_buf = match rx_recycle.try_recv() {
+                Ok(mut b) => {
+                    b.resize(to_read, 0);
+                    b
+                }
+                Err(_) => vec![0u8; to_read],
+            };
 
             match reader_src_file.read_exact(&mut read_buf).await {
                 Ok(_) => {
                     read_bytes_copied += to_read as u64;
-                    if tx.send(read_buf).await.is_err() {
+                    if tx_data.send(read_buf).await.is_err() {
                         break;
                     }
                 }
@@ -457,7 +479,7 @@ where
         Ok(())
     });
 
-    while let Some(chunk) = rx.recv().await {
+    while let Some(chunk) = rx_data.recv().await {
         if cancel_flag.load(Ordering::SeqCst) {
             return Err(crate::errors::CopyError::Cancelled);
         }
@@ -489,6 +511,9 @@ where
 
         bytes_copied += read_bytes as u64;
         progress_callback(read_bytes as u64);
+
+        // Recycle chunk buffer back to the reader
+        let _ = tx_recycle.try_send(chunk);
 
         // Dynamic Global Rate Limiting
         rate_limiter.consume(read_bytes).await;

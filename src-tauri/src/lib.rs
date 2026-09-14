@@ -1,12 +1,3 @@
-#![allow(
-    clippy::collapsible_if,
-    clippy::manual_flatten,
-    clippy::new_without_default,
-    clippy::too_many_arguments,
-    clippy::manual_unwrap_or_default,
-    clippy::needless_borrows_for_generic_args
-)]
-
 pub mod commands;
 pub mod engine;
 pub mod errors;
@@ -91,12 +82,11 @@ pub fn run() {
     let cli_args = parse_cli_args();
 
     #[cfg(windows)]
-    if let Some(ref args) = cli_args {
-        let rt = tokio::runtime::Builder::new_current_thread()
+    if let Some(ref args) = cli_args
+        && let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .unwrap();
-
+    {
         let spec = ipc::pipe_server::PipeJobSpec {
             src_paths: args.src_paths.clone(),
             dest_dir: args.dest_dir.clone().unwrap_or_default(),
