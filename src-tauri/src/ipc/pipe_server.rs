@@ -1,6 +1,6 @@
 #![cfg(windows)]
 
-use crate::engine::queue::QueueManager;
+use crate::engine::queue::{QueueManager, TransferEvent};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
@@ -14,7 +14,7 @@ pub struct PipeJobSpec {
 }
 
 pub fn start_pipe_server(queue_manager: Arc<QueueManager>) {
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         let pipe_name = r"\\.\pipe\CopyTej";
         let mut first = true;
 
@@ -52,11 +52,10 @@ pub fn start_pipe_server(queue_manager: Arc<QueueManager>) {
                     if let Ok(job_spec) = serde_json::from_slice::<PipeJobSpec>(&buffer) {
                         tracing::info!("Received job from named pipe: {:?}", job_spec);
                         if job_spec.dest_dir.is_empty() {
-                            use tauri::Emitter;
-                            let _ = q_manager.app_handle.emit(
-                                "transfer://configure-new",
-                                (job_spec.src_paths, job_spec.is_move),
-                            );
+                            q_manager.emit_event(TransferEvent::ConfigureNew {
+                                src_paths: job_spec.src_paths,
+                                is_move: job_spec.is_move,
+                            });
                         } else {
                             let _ = q_manager
                                 .add_job(job_spec.src_paths, job_spec.dest_dir, job_spec.is_move)

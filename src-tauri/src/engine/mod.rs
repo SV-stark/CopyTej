@@ -15,7 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use uuid::Uuid;
 
 pub fn format_bytes(bytes: u64) -> String {
-    ByteSize::b(bytes).to_string_as(true)
+    ByteSize::b(bytes).to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -243,6 +243,45 @@ fn try_block_clone(src_file: &std::fs::File, dest_file: &std::fs::File, len: u64
     }
 }
 
+#[cfg(windows)]
+pub fn atomic_rename_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    use windows::core::PCWSTR;
+
+    let from_wide: Vec<u16> = from
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let to_wide: Vec<u16> = to
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let success = unsafe {
+        MoveFileExW(
+            PCWSTR(from_wide.as_ptr()),
+            PCWSTR(to_wide.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+
+    if success.is_ok() {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn atomic_rename_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 pub async fn copy_file_chunked<F>(
     src_path: &Path,
@@ -254,6 +293,7 @@ pub async fn copy_file_chunked<F>(
     rate_limiter: Arc<GlobalRateLimiter>,
     hash_algorithm: Option<hasher::HashAlgorithm>,
     enable_block_cloning: bool,
+    enable_atomic: bool,
     progress_callback: F,
 ) -> crate::errors::Result<(u64, Option<String>)>
 where
@@ -358,14 +398,22 @@ where
         }
     }
 
+    let actual_write_path = if enable_atomic && start_offset == 0 {
+        let parent = dest_path.parent().unwrap_or_else(|| Path::new(""));
+        let file_name = dest_path.file_name().unwrap_or_default().to_string_lossy();
+        parent.join(format!("{}.copytej.part", file_name))
+    } else {
+        dest_path.to_path_buf()
+    };
+
     let mut dest_file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(start_offset == 0)
-        .open(dest_path)
+        .open(&actual_write_path)
         .await
         .map_err(|e| crate::errors::CopyError::IoWithPath {
-            path: dest_path.to_string_lossy().to_string(),
+            path: actual_write_path.to_string_lossy().to_string(),
             source: e,
         })?;
 
@@ -382,7 +430,7 @@ where
             .seek(SeekFrom::Start(start_offset))
             .await
             .map_err(|e| crate::errors::CopyError::IoWithPath {
-                path: dest_path.to_string_lossy().to_string(),
+                path: actual_write_path.to_string_lossy().to_string(),
                 source: e,
             })?;
     }
@@ -531,10 +579,16 @@ where
     } else if let Some(hasher) = xxhash_hasher {
         Some(format!("{:016x}", hasher.digest()))
     } else if let Some(hasher) = md5_hasher {
-        Some(format!("{:x}", hasher.compute()))
+        Some(format!("{:x}", hasher.finalize()))
     } else if let Some(hasher) = sha256_hasher {
         use sha2::Digest;
-        Some(format!("{:x}", hasher.finalize()))
+        Some(
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect(),
+        )
     } else {
         None
     };
@@ -544,9 +598,10 @@ where
         .flush()
         .await
         .map_err(|e| crate::errors::CopyError::IoWithPath {
-            path: dest_path.to_string_lossy().to_string(),
+            path: actual_write_path.to_string_lossy().to_string(),
             source: e,
         })?;
+    drop(dest_file);
 
     // Try copy timestamps (Creation, Last Access, Last Modified)
     let mut times = std::fs::FileTimes::new();
@@ -566,7 +621,7 @@ where
         has_times = true;
     }
     if has_times {
-        if let Ok(dest_std_file) = std::fs::File::open(dest_path) {
+        if let Ok(dest_std_file) = std::fs::File::open(&actual_write_path) {
             let _ = dest_std_file.set_times(times);
         }
     }
@@ -576,8 +631,17 @@ where
     {
         if let Ok(meta) = std::fs::metadata(src_path) {
             let attrs = std::os::windows::fs::MetadataExt::file_attributes(&meta);
-            set_win32_attributes(dest_path, attrs);
+            set_win32_attributes(&actual_write_path, attrs);
         }
+    }
+
+    if enable_atomic && start_offset == 0 && actual_write_path != dest_path {
+        atomic_rename_file(&actual_write_path, dest_path).map_err(|e| {
+            crate::errors::CopyError::IoWithPath {
+                path: dest_path.to_string_lossy().to_string(),
+                source: e,
+            }
+        })?;
     }
 
     Ok((bytes_copied, src_hash))
@@ -627,6 +691,7 @@ mod tests {
             cancel.clone(),
             rate_limiter,
             Some(hasher::HashAlgorithm::Blake3),
+            true,
             true,
             |_| {},
         )

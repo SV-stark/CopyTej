@@ -6,18 +6,50 @@ use crate::engine::{
 use crate::errors::{CopyError, Result};
 use crate::store::db::DbManager;
 use ahash::AHashSet as HashSet;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, atomic::Ordering};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast};
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TransferEvent {
+    StatusChanged {
+        job_id: String,
+        status: String,
+    },
+    JobProgress {
+        job_id: String,
+        bytes_done: u64,
+        speed_bps: u64,
+    },
+    FileProgress {
+        job_id: String,
+        src_path: String,
+        bytes_done: u64,
+    },
+    FileStatus {
+        job_id: String,
+        src_path: String,
+        status: String,
+    },
+    Conflict(crate::engine::conflict::ConflictInfo),
+    ConfigureNew {
+        src_paths: Vec<String>,
+        is_move: bool,
+    },
+    Notification {
+        title: String,
+        body: String,
+    },
+}
+
 pub struct QueueManager {
-    db: Arc<DbManager>,
-    engine: Arc<TransferEngine>,
-    conflict_manager: Arc<ConflictManager>,
-    pub app_handle: AppHandle,
+    pub db: Arc<DbManager>,
+    pub engine: Arc<TransferEngine>,
+    pub conflict_manager: Arc<ConflictManager>,
+    pub event_tx: broadcast::Sender<TransferEvent>,
     pub running_jobs: Mutex<HashSet<Uuid>>,
     notify_run: Arc<Notify>,
 }
@@ -27,21 +59,29 @@ impl QueueManager {
         db: Arc<DbManager>,
         engine: Arc<TransferEngine>,
         conflict_manager: Arc<ConflictManager>,
-        app_handle: AppHandle,
     ) -> Self {
+        let (event_tx, _) = broadcast::channel(512);
         Self {
             db,
             engine,
             conflict_manager,
-            app_handle,
+            event_tx,
             running_jobs: Mutex::new(HashSet::default()),
             notify_run: Arc::new(Notify::new()),
         }
     }
 
+    pub fn subscribe(&self) -> broadcast::Receiver<TransferEvent> {
+        self.event_tx.subscribe()
+    }
+
+    pub fn emit_event(&self, event: TransferEvent) {
+        let _ = self.event_tx.send(event);
+    }
+
     pub fn start_worker(self: Arc<Self>) {
         let manager = Arc::clone(&self);
-        tauri::async_runtime::spawn(async move {
+        tokio::spawn(async move {
             tracing::info!("QueueManager background worker started.");
             loop {
                 // Wait until notified or search for a queued job
@@ -76,21 +116,22 @@ impl QueueManager {
                     manager
                         .engine
                         .get_or_create_pause_flag(job.id)
-                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                        .store(false, Ordering::SeqCst);
                     manager
                         .engine
                         .get_or_create_cancel_flag(job.id)
-                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                        .store(false, Ordering::SeqCst);
 
                     let manager_clone = Arc::clone(&manager);
-                    tauri::async_runtime::spawn(async move {
+                    tokio::spawn(async move {
                         let _ =
                             manager_clone
                                 .db
                                 .update_job_status(job.id, JobStatus::Running, None);
-                        let _ = manager_clone
-                            .app_handle
-                            .emit("transfer://status-changed", (job.id.to_string(), "Running"));
+                        manager_clone.emit_event(TransferEvent::StatusChanged {
+                            job_id: job.id.to_string(),
+                            status: "Running".to_string(),
+                        });
 
                         let job_res = manager_clone.run_job(&mut job).await;
 
@@ -103,7 +144,7 @@ impl QueueManager {
                                 if manager_clone
                                     .engine
                                     .get_or_create_pause_flag(job.id)
-                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                    .load(Ordering::SeqCst)
                                 {
                                     tracing::info!("Job {} paused.", job.id);
                                     JobStatus::Paused
@@ -125,29 +166,22 @@ impl QueueManager {
                             final_status.clone(),
                             Some(now),
                         );
-                        let _ = manager_clone.app_handle.emit(
-                            "transfer://status-changed",
-                            (job.id.to_string(), format!("{:?}", final_status)),
-                        );
+                        manager_clone.emit_event(TransferEvent::StatusChanged {
+                            job_id: job.id.to_string(),
+                            status: format!("{:?}", final_status),
+                        });
 
-                        // Trigger completion notification if the job succeeded
                         if let JobStatus::Done = final_status
                             && let Ok(Some(loaded_job)) = manager_clone.db.get_job(job.id)
                         {
-                            use tauri_plugin_notification::NotificationExt;
-                            let title = "Transfer Completed".to_string();
-                            let body = format!(
-                                "Successfully copied {} items to {}",
-                                loaded_job.files.len(),
-                                loaded_job.dest_dir
-                            );
-                            let _ = manager_clone
-                                .app_handle
-                                .notification()
-                                .builder()
-                                .title(title)
-                                .body(body)
-                                .show();
+                            manager_clone.emit_event(TransferEvent::Notification {
+                                title: "Transfer Completed".to_string(),
+                                body: format!(
+                                    "Successfully copied {} items to {}",
+                                    loaded_job.files.len(),
+                                    loaded_job.dest_dir
+                                ),
+                            });
                         }
 
                         manager_clone.running_jobs.lock().unwrap().remove(&job.id);
@@ -306,31 +340,60 @@ impl QueueManager {
                     }
                 }
 
-                // Verify available disk space on destination volume using sysinfo
-                if let Ok(dest_canonical) = dunce::canonicalize(&dest_dir_clone)
-                    .or_else(|_| Ok::<_, std::io::Error>(Path::new(&dest_dir_clone).to_path_buf()))
-                {
-                    let disks = sysinfo::Disks::new_with_refreshed_list();
-                    if let Some(disk) = disks
-                        .iter()
-                        .find(|d| dest_canonical.starts_with(d.mount_point()))
-                        && disk.available_space() < bytes_total
-                    {
-                        tracing::warn!(
-                            "Low disk space warning for {}: required {}, available {}",
-                            disk.mount_point().to_string_lossy(),
-                            bytes_total,
-                            disk.available_space()
-                        );
-                    }
-                }
-
                 Ok((files, bytes_total))
             })
             .await
-            .map_err(CopyError::Join)??;
+            .map_err(|e| CopyError::Custom(format!("Thread join error: {}", e)))??;
 
-        let now = chrono::Utc::now().timestamp();
+        // Pre-flight disk space interrogation
+        if !files.is_empty() {
+            let dest_parent = Path::new(&dest_dir);
+            let mut check_dir = dest_parent.to_path_buf();
+            while !check_dir.exists() {
+                if let Some(parent) = check_dir.parent() {
+                    check_dir = parent.to_path_buf();
+                } else {
+                    break;
+                }
+            }
+
+            if let Ok(disks) = sysinfo::Disks::new_with_refreshed_list()
+                .list()
+                .iter()
+                .try_fold(Vec::new(), |mut acc, d| {
+                    acc.push((d.mount_point().to_path_buf(), d.available_space()));
+                    Ok::<_, ()>(acc)
+                })
+            {
+                let canonical_target =
+                    dunce::canonicalize(&check_dir).unwrap_or_else(|_| check_dir.clone());
+                let mut best_match: Option<(PathBuf, u64)> = None;
+
+                for (mount_point, available_space) in disks {
+                    let canonical_mount =
+                        dunce::canonicalize(&mount_point).unwrap_or_else(|_| mount_point.clone());
+                    if canonical_target.starts_with(&canonical_mount) {
+                        if let Some((ref cur_mount, _)) = best_match {
+                            if canonical_mount.as_os_str().len() > cur_mount.as_os_str().len() {
+                                best_match = Some((canonical_mount, available_space));
+                            }
+                        } else {
+                            best_match = Some((canonical_mount, available_space));
+                        }
+                    }
+                }
+
+                if let Some((_, available_space)) = best_match
+                    && available_space < bytes_total
+                {
+                    return Err(CopyError::InsufficientSpace {
+                        required: bytes_total,
+                        available: available_space,
+                    });
+                }
+            }
+        }
+
         let job = TransferJob {
             id: job_id,
             src_paths,
@@ -341,24 +404,53 @@ impl QueueManager {
             bytes_total,
             bytes_done: 0,
             speed_bps: 0,
-            started_at: Some(now),
+            started_at: None,
             finished_at: None,
         };
 
-        self.db.insert_job(&job)?;
-
-        let _ = self
-            .app_handle
-            .emit("transfer://new-job", job_id.to_string());
-
+        self.db.create_job(&job)?;
         self.trigger_worker();
         Ok(job_id)
     }
 
-    async fn run_job(&self, job: &mut TransferJob) -> Result<()> {
-        let app_handle = self.app_handle.clone();
+    pub fn pause_job(&self, job_id: Uuid) {
+        self.engine.pause_job(job_id);
+        let _ = self.db.update_job_status(job_id, JobStatus::Paused, None);
+        self.emit_event(TransferEvent::StatusChanged {
+            job_id: job_id.to_string(),
+            status: "Paused".to_string(),
+        });
+    }
 
-        // Reload settings
+    pub fn resume_job(&self, job_id: Uuid) {
+        self.engine.resume_job(job_id);
+        let _ = self.db.update_job_status(job_id, JobStatus::Queued, None);
+        self.emit_event(TransferEvent::StatusChanged {
+            job_id: job_id.to_string(),
+            status: "Queued".to_string(),
+        });
+        self.trigger_worker();
+    }
+
+    pub fn cancel_job(&self, job_id: Uuid) {
+        self.engine.cancel_job(job_id);
+        let _ = self.db.update_job_status(
+            job_id,
+            JobStatus::Canceled,
+            Some(chrono::Utc::now().timestamp()),
+        );
+        self.emit_event(TransferEvent::StatusChanged {
+            job_id: job_id.to_string(),
+            status: "Canceled".to_string(),
+        });
+    }
+
+    async fn run_job(&self, job: &mut TransferJob) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        self.db
+            .update_job_status(job.id, JobStatus::Running, Some(now))?;
+        job.started_at = Some(now);
+
         let auto_verify = self
             .db
             .get_setting("auto_verify")
@@ -385,6 +477,13 @@ impl QueueManager {
             .unwrap_or("true".to_string())
             == "true";
 
+        let enable_atomic = self
+            .db
+            .get_setting("enable_atomic")
+            .unwrap_or(Some("true".to_string()))
+            .unwrap_or("true".to_string())
+            == "true";
+
         let speed_limit_kbps = self
             .db
             .get_setting("speed_limit_kbps")
@@ -394,7 +493,7 @@ impl QueueManager {
             .unwrap_or(0);
         self.engine
             .global_speed_limit_kbps
-            .store(speed_limit_kbps, std::sync::atomic::Ordering::SeqCst);
+            .store(speed_limit_kbps, Ordering::SeqCst);
 
         let mut overall_bytes_done = job.bytes_done;
 
@@ -415,7 +514,7 @@ impl QueueManager {
             if self
                 .engine
                 .get_or_create_cancel_flag(job.id)
-                .load(std::sync::atomic::Ordering::SeqCst)
+                .load(Ordering::SeqCst)
             {
                 return Err(CopyError::Cancelled);
             }
@@ -436,10 +535,11 @@ impl QueueManager {
                             None,
                             None,
                         );
-                        let _ = app_handle.emit(
-                            "transfer://file-status",
-                            (job.id.to_string(), file.src.clone(), "Done"),
-                        );
+                        self.emit_event(TransferEvent::FileStatus {
+                            job_id: job.id.to_string(),
+                            src_path: file.src.clone(),
+                            status: "Done".to_string(),
+                        });
                         continue;
                     }
                     Err(e) => {
@@ -493,14 +593,16 @@ impl QueueManager {
                             None,
                             None,
                         );
-                        let _ = app_handle.emit(
-                            "transfer://file-progress",
-                            (job.id.to_string(), file.src.clone(), file.bytes_total),
-                        );
-                        let _ = app_handle.emit(
-                            "transfer://file-status",
-                            (job.id.to_string(), file.src.clone(), "Done"),
-                        );
+                        self.emit_event(TransferEvent::FileProgress {
+                            job_id: job.id.to_string(),
+                            src_path: file.src.clone(),
+                            bytes_done: file.bytes_total,
+                        });
+                        self.emit_event(TransferEvent::FileStatus {
+                            job_id: job.id.to_string(),
+                            src_path: file.src.clone(),
+                            status: "Done".to_string(),
+                        });
                         overall_bytes_done += file.bytes_total - file.bytes_done;
                         continue;
                     }
@@ -568,6 +670,7 @@ impl QueueManager {
                 let resolution = match resolution {
                     Some(res) => res,
                     None => {
+                        let bus = self.event_tx.clone();
                         let res = self
                             .conflict_manager
                             .ask_user(
@@ -577,11 +680,8 @@ impl QueueManager {
                                 get_modified_time(&src_meta),
                                 dest_meta.len(),
                                 get_modified_time(&dest_meta),
-                                {
-                                    let app = app_handle.clone();
-                                    move |info| {
-                                        let _ = app.emit("transfer://conflict", info);
-                                    }
+                                move |info| {
+                                    let _ = bus.send(TransferEvent::Conflict(info));
                                 },
                             )
                             .await?;
@@ -672,7 +772,7 @@ impl QueueManager {
                         }
                     }
                     ConflictResolution::Overwrite | ConflictResolution::OverwriteAll => {
-                        // Do nothing, standard write will truncate/overwrite
+                        // Truncate/overwrite
                     }
                     _ => {}
                 }
@@ -751,11 +851,12 @@ impl QueueManager {
                     Arc::clone(&self.engine.rate_limiter),
                     if auto_verify { Some(hash_algo) } else { None },
                     enable_block_cloning,
+                    enable_atomic,
                     {
                         let last_file_bytes_done_cb = Arc::clone(&last_file_bytes_done);
                         let progress_state_cb = Arc::clone(&progress_state);
                         let db_ref = Arc::clone(&self.db);
-                        let app_emitter = app_handle.clone();
+                        let bus_emitter = self.event_tx.clone();
                         let file_src = file.src.clone();
                         let file_total = file.bytes_total;
                         move |chunk_size| {
@@ -778,10 +879,11 @@ impl QueueManager {
                                     FileStatus::Copying,
                                 );
 
-                                let _ = app_emitter.emit(
-                                    "transfer://file-progress",
-                                    (job_id.to_string(), file_src.clone(), current_file_bytes),
-                                );
+                                let _ = bus_emitter.send(TransferEvent::FileProgress {
+                                    job_id: job_id.to_string(),
+                                    src_path: file_src.clone(),
+                                    bytes_done: current_file_bytes,
+                                });
                                 state.last_file_emit = now;
                             }
 
@@ -814,14 +916,11 @@ impl QueueManager {
                             }
 
                             if now.duration_since(state.last_emit) > Duration::from_millis(200) {
-                                let _ = app_emitter.emit(
-                                    "transfer://job-progress",
-                                    (
-                                        job_id.to_string(),
-                                        state.overall_bytes_done,
-                                        state.speed_bps,
-                                    ),
-                                );
+                                let _ = bus_emitter.send(TransferEvent::JobProgress {
+                                    job_id: job_id.to_string(),
+                                    bytes_done: state.overall_bytes_done,
+                                    speed_bps: state.speed_bps,
+                                });
                                 state.last_emit = now;
                             }
                         }
@@ -870,10 +969,11 @@ impl QueueManager {
                             None,
                             None,
                         );
-                        let _ = app_handle.emit(
-                            "transfer://file-status",
-                            (job.id.to_string(), file.src.clone(), "Verifying"),
-                        );
+                        self.emit_event(TransferEvent::FileStatus {
+                            job_id: job.id.to_string(),
+                            src_path: file.src.clone(),
+                            status: "Verifying".to_string(),
+                        });
 
                         let src_hash = match src_hash_opt {
                             Some(h) => Ok(h),
@@ -970,10 +1070,11 @@ impl QueueManager {
                 .db
                 .update_job_progress(job.id, overall_bytes_done, speed_bps);
 
-            let _ = app_handle.emit(
-                "transfer://job-progress",
-                (job.id.to_string(), overall_bytes_done, speed_bps),
-            );
+            self.emit_event(TransferEvent::JobProgress {
+                job_id: job.id.to_string(),
+                bytes_done: overall_bytes_done,
+                speed_bps,
+            });
         }
 
         // Clean up empty directories for move jobs
@@ -993,24 +1094,21 @@ impl QueueManager {
         }
 
         // Final UI progress update
-        let _ = app_handle.emit(
-            "transfer://job-progress",
-            (job.id.to_string(), overall_bytes_done, 0u64),
-        );
+        self.emit_event(TransferEvent::JobProgress {
+            job_id: job.id.to_string(),
+            bytes_done: overall_bytes_done,
+            speed_bps: 0,
+        });
 
-        // Send OS notification via tauri-plugin-notification
-        use tauri_plugin_notification::NotificationExt;
         let op_name = if job.is_move { "Move" } else { "Copy" };
-        let _ = app_handle
-            .notification()
-            .builder()
-            .title(format!("CopyTej {} Completed", op_name))
-            .body(format!(
+        self.emit_event(TransferEvent::Notification {
+            title: format!("CopyTej {} Completed", op_name),
+            body: format!(
                 "Finished transferring {} items to {}",
                 job.src_paths.len(),
                 job.dest_dir
-            ))
-            .show();
+            ),
+        });
 
         Ok(())
     }

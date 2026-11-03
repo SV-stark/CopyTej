@@ -86,6 +86,10 @@ impl DbManager {
         Ok(())
     }
 
+    pub fn create_job(&self, job: &TransferJob) -> Result<()> {
+        self.insert_job(job)
+    }
+
     pub fn insert_job(&self, job: &TransferJob) -> Result<()> {
         let conn = self.conn.lock().unwrap();
 

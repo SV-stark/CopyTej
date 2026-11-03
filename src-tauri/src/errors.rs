@@ -40,6 +40,9 @@ pub enum CopyError {
     #[error("Operation cancelled")]
     Cancelled,
 
+    #[error("Insufficient disk space: available {available} bytes, required {required} bytes")]
+    InsufficientSpace { available: u64, required: u64 },
+
     #[error("Directory scan error: {0}")]
     Jwalk(String),
 

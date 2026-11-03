@@ -45,7 +45,11 @@ fn hash_file_internal(file: &File, algorithm: HashAlgorithm) -> Result<String> {
                 HashAlgorithm::Sha256 => {
                     let mut hasher = sha2::Sha256::new();
                     hasher.update(&mmap);
-                    Ok(format!("{:x}", hasher.finalize()))
+                    Ok(hasher
+                        .finalize()
+                        .iter()
+                        .map(|b| format!("{:02x}", b))
+                        .collect())
                 }
             };
         }
@@ -117,7 +121,7 @@ fn hash_file_internal(file: &File, algorithm: HashAlgorithm) -> Result<String> {
                 }
                 hasher.consume(&buffer[..bytes_read]);
             }
-            Ok(format!("{:x}", hasher.compute()))
+            Ok(format!("{:x}", hasher.finalize()))
         }
         HashAlgorithm::Sha256 => {
             let mut hasher = sha2::Sha256::new();
@@ -133,7 +137,11 @@ fn hash_file_internal(file: &File, algorithm: HashAlgorithm) -> Result<String> {
                 }
                 hasher.update(&buffer[..bytes_read]);
             }
-            Ok(format!("{:x}", hasher.finalize()))
+            Ok(hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect())
         }
     }
 }
