@@ -1,4 +1,4 @@
-name: Build and Package Setup
+name: Build and Test (Pure Rust)
 
 on:
   push:
@@ -7,49 +7,33 @@ on:
 
 jobs:
   build-windows:
-    name: Build Setup (Windows)
+    name: Build & Test (Windows)
     runs-on: windows-latest
-
-    permissions:
-      contents: write
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-          cache: 'npm'
-
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Rust Cache
         uses: swatinem/rust-cache@v2
-        with:
-          workspaces: './src-tauri -> target'
 
-      - name: Install Node Dependencies
-        run: npm ci
+      - name: Clippy Check
+        run: cargo clippy --workspace --all-targets
 
-      - name: Build and Publish Nightly Release
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: nightly
-          releaseName: 'Nightly Build'
-          releaseBody: 'Automatic pre-release bundle updated on every successful commit push.'
-          releaseDraft: false
-          prerelease: true
+      - name: Run Workspace Tests
+        run: cargo test --workspace
 
-      - name: Upload Windows Setup Artifacts
+      - name: Build Release Binary
+        run: cargo build --release -p copytej-app
+
+      - name: Upload Windows Binary
         uses: actions/upload-artifact@v4
         with:
-          name: CopyTej-Setup
-          path: |
-            src-tauri/target/release/bundle/msi/*.msi
-            src-tauri/target/release/bundle/nsis/*.exe
-          if-no-files-found: warn
+          name: CopyTej-Windows
+          path: target/release/copytej-app.exe
+          if-no-files-found: error

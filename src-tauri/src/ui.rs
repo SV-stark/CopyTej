@@ -1,8 +1,8 @@
 use crate::commands;
 use crate::engine::conflict::{ConflictInfo, ConflictManager, ConflictResolution};
 use crate::engine::queue::{QueueManager, TransferEvent};
-use crate::engine::{JobStatus, TransferEngine, TransferJob};
-use crate::store::db::DbManager;
+use crate::engine::{JobStatus, TransferEngine};
+use crate::store::db::{DbManager, TransferJobSummary};
 use bytesize::ByteSize;
 use chrono::{DateTime, Local};
 use gpui_kit::component::ActiveTheme;
@@ -12,7 +12,6 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::sync::Arc;
-use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,9 +27,10 @@ pub struct CopyTejApp {
     engine: Arc<TransferEngine>,
     queue_manager: Arc<QueueManager>,
     conflict_manager: Arc<ConflictManager>,
+    rt_handle: tokio::runtime::Handle,
     active_tab: Tab,
-    active_jobs: Vec<TransferJob>,
-    history_jobs: Vec<TransferJob>,
+    active_jobs: Vec<TransferJobSummary>,
+    history_jobs: Vec<TransferJobSummary>,
     active_conflict: Option<ConflictInfo>,
     new_src_paths: Vec<String>,
     new_dest_dir: String,
@@ -41,31 +41,47 @@ pub struct CopyTejApp {
 }
 
 impl CopyTejApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Arc<DbManager>,
         engine: Arc<TransferEngine>,
         queue_manager: Arc<QueueManager>,
         conflict_manager: Arc<ConflictManager>,
+        rt_handle: tokio::runtime::Handle,
         initial_sources: Vec<String>,
         initial_is_move: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        let active_jobs = db.get_active_jobs().unwrap_or_default();
-        let history_jobs = commands::get_history(&db, 50, 0).unwrap_or_default();
+        let active_jobs = db.get_active_job_summaries().unwrap_or_default();
+        let history_jobs = db.get_history_summaries(50, 0).unwrap_or_default();
         let speed_str = db
             .get_setting("speed_limit_kbps")
             .unwrap_or_default()
             .unwrap_or_default();
         let speed_limit = speed_str.parse::<u64>().unwrap_or(0);
+        let enable_atomic = db
+            .get_setting("enable_atomic")
+            .unwrap_or_default()
+            .map(|v| v == "true")
+            .unwrap_or(true);
 
         let (event_tx, event_rx) = async_channel::unbounded::<TransferEvent>();
         let mut broadcast_rx = queue_manager.subscribe();
 
         // Bridge Tokio broadcast channel into async_channel for GPUI
-        tokio::spawn(async move {
-            while let Ok(event) = broadcast_rx.recv().await {
-                if event_tx.send(event).await.is_err() {
-                    break;
+        rt_handle.spawn(async move {
+            loop {
+                match broadcast_rx.recv().await {
+                    Ok(event) => {
+                        if event_tx.send(event).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!("UI event bridge lagged by {} events", skipped);
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -75,25 +91,7 @@ impl CopyTejApp {
             while let Ok(event) = event_rx.recv().await {
                 if let Some(this) = this.upgrade() {
                     this.update(cx, |this, cx| {
-                        this.handle_transfer_event(event);
-                        cx.notify();
-                    });
-                } else {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        // Periodic ticker to refresh active jobs and speed display
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(500))
-                    .await;
-                if let Some(this) = this.upgrade() {
-                    this.update(cx, |this, cx| {
-                        this.refresh_active_jobs();
+                        this.handle_transfer_event(event, cx);
                         cx.notify();
                     });
                 } else {
@@ -108,6 +106,7 @@ impl CopyTejApp {
             engine,
             queue_manager,
             conflict_manager,
+            rt_handle,
             active_tab: if !initial_sources.is_empty() {
                 Tab::NewTransfer
             } else if !active_jobs.is_empty() {
@@ -121,25 +120,51 @@ impl CopyTejApp {
             new_src_paths: initial_sources,
             new_dest_dir: String::new(),
             new_is_move: initial_is_move,
-            enable_atomic: true,
+            enable_atomic,
             speed_limit_kbps: speed_limit,
             status_banner: None,
         }
     }
 
-    fn refresh_active_jobs(&mut self) {
-        if let Ok(jobs) = self.db.get_active_jobs() {
-            self.active_jobs = jobs;
-        }
+    fn schedule_refresh_active_jobs(&self, cx: &mut Context<Self>) {
+        let db = Arc::clone(&self.db);
+        cx.spawn(async move |this, cx| {
+            let jobs = cx
+                .background_executor()
+                .spawn(async move { db.get_active_job_summaries() })
+                .await;
+            if let Ok(jobs) = jobs
+                && let Some(this) = this.upgrade()
+            {
+                this.update(cx, |this, cx| {
+                    this.active_jobs = jobs;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
-    fn refresh_history(&mut self) {
-        if let Ok(jobs) = commands::get_history(&self.db, 50, 0) {
-            self.history_jobs = jobs;
-        }
+    fn schedule_refresh_history(&self, cx: &mut Context<Self>) {
+        let db = Arc::clone(&self.db);
+        cx.spawn(async move |this, cx| {
+            let jobs = cx
+                .background_executor()
+                .spawn(async move { db.get_history_summaries(50, 0) })
+                .await;
+            if let Ok(jobs) = jobs
+                && let Some(this) = this.upgrade()
+            {
+                this.update(cx, |this, cx| {
+                    this.history_jobs = jobs;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
-    fn handle_transfer_event(&mut self, event: TransferEvent) {
+    fn handle_transfer_event(&mut self, event: TransferEvent, cx: &mut Context<Self>) {
         match event {
             TransferEvent::Conflict(conflict) => {
                 self.active_conflict = Some(conflict);
@@ -158,15 +183,34 @@ impl CopyTejApp {
                     job.speed_bps = speed_bps;
                 }
             }
+            TransferEvent::FileStatus {
+                job_id,
+                src_path,
+                status,
+            } => {
+                if let Ok(uuid) = Uuid::parse_str(&job_id)
+                    && let Some(job) = self.active_jobs.iter_mut().find(|j| j.id == uuid)
+                {
+                    if status == "Copying" {
+                        job.current_file = Some(src_path);
+                    } else if status == "Done" {
+                        job.files_done = (job.files_done + 1).min(job.files_total);
+                    }
+                }
+            }
             TransferEvent::StatusChanged { .. } => {
-                self.refresh_active_jobs();
-                self.refresh_history();
+                self.schedule_refresh_active_jobs(cx);
+                self.schedule_refresh_history(cx);
             }
             TransferEvent::ConfigureNew { src_paths, is_move } => {
-                self.new_src_paths = src_paths;
+                for path in src_paths {
+                    if !self.new_src_paths.contains(&path) {
+                        self.new_src_paths.push(path);
+                    }
+                }
                 self.new_is_move = is_move;
                 self.active_tab = Tab::NewTransfer;
-                self.refresh_active_jobs();
+                self.schedule_refresh_active_jobs(cx);
             }
             TransferEvent::Notification { title, body } => {
                 self.status_banner = Some((format!("{}: {}", title, body), false));
@@ -182,7 +226,7 @@ impl CopyTejApp {
         }
     }
 
-    fn start_new_transfer(&mut self) {
+    fn start_new_transfer(&mut self, cx: &mut Context<Self>) {
         if self.new_src_paths.is_empty() {
             self.status_banner = Some((
                 "Please add at least one source file or folder.".to_string(),
@@ -200,13 +244,38 @@ impl CopyTejApp {
         let dest_dir = self.new_dest_dir.clone();
         let is_move = self.new_is_move;
 
-        tokio::spawn(async move {
-            let _ = q_mgr.add_job(src_paths, dest_dir, is_move).await;
+        let (tx, rx) = async_channel::bounded(1);
+        self.rt_handle.spawn(async move {
+            let res = q_mgr
+                .add_job(src_paths, dest_dir, is_move)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
         });
 
-        self.new_src_paths.clear();
-        self.active_tab = Tab::Transfers;
-        self.status_banner = Some(("Transfer queued successfully.".to_string(), false));
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await
+                && let Some(this) = this.upgrade()
+            {
+                this.update(cx, |this, cx| {
+                    match res {
+                        Ok(_) => {
+                            this.new_src_paths.clear();
+                            this.active_tab = Tab::Transfers;
+                            this.status_banner =
+                                Some(("Transfer queued successfully.".to_string(), false));
+                            this.schedule_refresh_active_jobs(cx);
+                        }
+                        Err(err) => {
+                            this.status_banner =
+                                Some((format!("Failed to queue transfer: {}", err), true));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn render_header(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -233,7 +302,7 @@ impl CopyTejApp {
                             .text_color(theme.foreground)
                             .child("CopyTej"),
                     )
-                    .child(Badge::new().child("v0.5.0 Pure Rust"))
+                    .child(Badge::new().child("v0.6.0 Pure Rust"))
                     .child(Badge::new().child("DirectX12 Engine")),
             )
             .child(
@@ -272,9 +341,9 @@ impl CopyTejApp {
                     move |this, _, _, cx| {
                         this.active_tab = tab;
                         if tab == Tab::History {
-                            this.refresh_history();
+                            this.schedule_refresh_history(cx);
                         } else if tab == Tab::Transfers {
-                            this.refresh_active_jobs();
+                            this.schedule_refresh_active_jobs(cx);
                         }
                         cx.notify();
                     },
@@ -375,7 +444,7 @@ impl CopyTejApp {
             .into_any_element()
     }
 
-    fn render_job_card(&self, job: &TransferJob, cx: &Context<Self>) -> impl IntoElement {
+    fn render_job_card(&self, job: &TransferJobSummary, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let job_id = job.id;
         let is_running = job.status == JobStatus::Running;
@@ -393,25 +462,16 @@ impl CopyTejApp {
         let done_str = ByteSize(done_bytes).to_string();
         let total_str = ByteSize(total_bytes).to_string();
 
-        let files_done = job
-            .files
-            .iter()
-            .filter(|f| f.status == crate::engine::FileStatus::Done)
-            .count();
-        let files_total = job.files.len();
+        let files_done = job.files_done;
+        let files_total = job.files_total;
 
-        let current_file = job
-            .files
-            .iter()
-            .find(|f| f.status == crate::engine::FileStatus::Copying)
-            .map(|f| f.src.clone())
-            .unwrap_or_else(|| {
-                if done_bytes == total_bytes && total_bytes > 0 {
-                    "Finalizing verification...".to_string()
-                } else {
-                    "Preparing transfer engine...".to_string()
-                }
-            });
+        let current_file = job.current_file.clone().unwrap_or_else(|| {
+            if done_bytes == total_bytes && total_bytes > 0 {
+                "Finalizing verification...".to_string()
+            } else {
+                "Preparing transfer engine...".to_string()
+            }
+        });
 
         // ETA calculation
         let eta_str = if is_running && job.speed_bps > 0 && done_bytes < total_bytes {
@@ -469,7 +529,7 @@ impl CopyTejApp {
                                         } else {
                                             this.queue_manager.pause_job(job_id);
                                         }
-                                        this.refresh_active_jobs();
+                                        this.schedule_refresh_active_jobs(cx);
                                         cx.notify();
                                     })),
                             )
@@ -479,7 +539,7 @@ impl CopyTejApp {
                                     .label("Cancel")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.queue_manager.cancel_job(job_id);
-                                        this.refresh_active_jobs();
+                                        this.schedule_refresh_active_jobs(cx);
                                         cx.notify();
                                     })),
                             ),
@@ -675,22 +735,44 @@ impl CopyTejApp {
                                         Button::new("add-files-btn")
                                             .outline()
                                             .label("Add Files...")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(files) = commands::select_files() {
-                                                    this.new_src_paths.extend(files);
-                                                    cx.notify();
-                                                }
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.spawn(async move |this, cx| {
+                                                    let files = cx
+                                                        .background_executor()
+                                                        .spawn(async move { commands::select_files() })
+                                                        .await;
+                                                    if let Some(files) = files
+                                                        && let Some(this) = this.upgrade()
+                                                    {
+                                                        this.update(cx, |this, cx| {
+                                                            this.new_src_paths.extend(files);
+                                                            cx.notify();
+                                                        });
+                                                    }
+                                                })
+                                                .detach();
                                             })),
                                     )
                                     .child(
                                         Button::new("add-folder-btn")
                                             .outline()
                                             .label("Add Folder...")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(dir) = commands::select_directory() {
-                                                    this.new_src_paths.push(dir);
-                                                    cx.notify();
-                                                }
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.spawn(async move |this, cx| {
+                                                    let dir = cx
+                                                        .background_executor()
+                                                        .spawn(async move { commands::select_directory() })
+                                                        .await;
+                                                    if let Some(dir) = dir
+                                                        && let Some(this) = this.upgrade()
+                                                    {
+                                                        this.update(cx, |this, cx| {
+                                                            this.new_src_paths.push(dir);
+                                                            cx.notify();
+                                                        });
+                                                    }
+                                                })
+                                                .detach();
                                             })),
                                     )
                                     .child(
@@ -777,11 +859,22 @@ impl CopyTejApp {
                                 Button::new("browse-dest-btn")
                                     .outline()
                                     .label("Browse Destination...")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(dir) = commands::select_directory() {
-                                            this.new_dest_dir = dir;
-                                            cx.notify();
-                                        }
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.spawn(async move |this, cx| {
+                                            let dir = cx
+                                                .background_executor()
+                                                .spawn(async move { commands::select_directory() })
+                                                .await;
+                                            if let Some(dir) = dir
+                                                && let Some(this) = this.upgrade()
+                                            {
+                                                this.update(cx, |this, cx| {
+                                                    this.new_dest_dir = dir;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        })
+                                        .detach();
                                     })),
                             ),
                     ),
@@ -831,6 +924,13 @@ impl CopyTejApp {
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.enable_atomic = !this.enable_atomic;
+                                        let val = if this.enable_atomic { "true" } else { "false" };
+                                        let _ = commands::set_setting(
+                                            &this.engine,
+                                            &this.db,
+                                            "enable_atomic",
+                                            val,
+                                        );
                                         cx.notify();
                                     })),
                             ),
@@ -845,7 +945,7 @@ impl CopyTejApp {
                             .primary()
                             .label("Start Transfer")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_new_transfer();
+                                this.start_new_transfer(cx);
                                 cx.notify();
                             })),
                     ),
@@ -883,7 +983,7 @@ impl CopyTejApp {
                                     .outline()
                                     .label("Refresh")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_history();
+                                        this.schedule_refresh_history(cx);
                                         cx.notify();
                                     })),
                             )
@@ -893,7 +993,7 @@ impl CopyTejApp {
                                     .label("Clear History")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let _ = commands::clear_history(&this.db);
-                                        this.refresh_history();
+                                        this.schedule_refresh_history(cx);
                                         cx.notify();
                                     })),
                             ),
@@ -927,9 +1027,8 @@ impl CopyTejApp {
             )
     }
 
-    fn render_history_item(&self, job: &TransferJob, cx: &Context<Self>) -> AnyElement {
+    fn render_history_item(&self, job: &TransferJobSummary, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let job_clone = job.clone();
         let job_id = job.id;
 
         let date_str = job
@@ -943,7 +1042,7 @@ impl CopyTejApp {
             .unwrap_or_else(|| "Unknown date".to_string());
 
         let total_size_str = ByteSize(job.bytes_total).to_string();
-        let files_count = job.files.len();
+        let files_count = job.files_total;
 
         div()
             .flex()
@@ -994,11 +1093,31 @@ impl CopyTejApp {
                             .outline()
                             .label("Export CSV")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                match commands::export_job_report(&job_clone, "csv") {
-                                    Ok(msg) => this.status_banner = Some((msg, false)),
-                                    Err(e) => this.status_banner = Some((e, true)),
-                                }
-                                cx.notify();
+                                let db = Arc::clone(&this.db);
+                                cx.spawn(async move |this, cx| {
+                                    let res = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            match commands::get_job_details(&db, job_id) {
+                                                Ok(Some(full_job)) => {
+                                                    commands::export_job_report(&full_job, "csv")
+                                                }
+                                                Ok(None) => Err("Job not found".to_string()),
+                                                Err(e) => Err(e),
+                                            }
+                                        })
+                                        .await;
+                                    if let Some(this) = this.upgrade() {
+                                        this.update(cx, |this, cx| {
+                                            match res {
+                                                Ok(msg) => this.status_banner = Some((msg, false)),
+                                                Err(e) => this.status_banner = Some((e, true)),
+                                            }
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .detach();
                             })),
                     )
                     .child(
@@ -1007,7 +1126,7 @@ impl CopyTejApp {
                             .label("Delete")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let _ = commands::delete_job(&this.db, job_id);
-                                this.refresh_history();
+                                this.schedule_refresh_history(cx);
                                 cx.notify();
                             })),
                     ),
@@ -1054,7 +1173,13 @@ impl CopyTejApp {
                                     .text_color(theme.foreground)
                                     .child("Windows Explorer Interceptor (Ctrl+Shift+V)"),
                             )
-                            .child(Badge::new().child("Active")),
+                            .child({
+                                #[cfg(windows)]
+                                let active = crate::interceptor::is_interceptor_running();
+                                #[cfg(not(windows))]
+                                let active = false;
+                                Badge::new().child(if active { "Active" } else { "Inactive" })
+                            }),
                     )
                     .child(
                         div()
@@ -1186,13 +1311,13 @@ impl CopyTejApp {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("• UI: GPUI Kit 0.9.0 with DirectX 12 hardware acceleration (gpui-fast)"),
+                            .child("• UI: GPUI Kit 0.12.0 with DirectX 12 hardware acceleration (gpui-fast)"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("• I/O: Win32 unbuffered sequential read/write with 4MB circular ring buffers"),
+                            .child("• I/O: Async double-buffered chunked pipeline with adaptive 64KB–4MB buffer pooling"),
                     )
                     .child(
                         div()

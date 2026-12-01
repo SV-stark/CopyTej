@@ -33,7 +33,7 @@ pub fn is_interceptor_running() -> bool {
     INTERCEPTOR_RUNNING.load(Ordering::SeqCst)
 }
 
-pub fn start_interceptor(queue_manager: Arc<QueueManager>) {
+pub fn start_interceptor(queue_manager: Arc<QueueManager>, rt_handle: tokio::runtime::Handle) {
     if INTERCEPTOR_RUNNING.swap(true, Ordering::SeqCst) {
         return; // Already running
     }
@@ -71,7 +71,7 @@ pub fn start_interceptor(queue_manager: Arc<QueueManager>) {
 
                     if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == HOTKEY_ID {
                         tracing::info!("Interceptor triggered via hotkey Ctrl+Shift+V");
-                        handle_intercept(&queue_manager);
+                        handle_intercept(&queue_manager, &rt_handle);
                     }
 
                     DispatchMessageW(&msg);
@@ -97,11 +97,14 @@ pub fn stop_interceptor() {
     }
 }
 
-pub fn trigger_manual_intercept(queue_manager: &Arc<QueueManager>) -> bool {
-    handle_intercept(queue_manager)
+pub fn trigger_manual_intercept(
+    queue_manager: &Arc<QueueManager>,
+    rt_handle: &tokio::runtime::Handle,
+) -> bool {
+    handle_intercept(queue_manager, rt_handle)
 }
 
-fn handle_intercept(queue_manager: &Arc<QueueManager>) -> bool {
+fn handle_intercept(queue_manager: &Arc<QueueManager>, rt_handle: &tokio::runtime::Handle) -> bool {
     let target_dir = match get_active_explorer_target_dir() {
         Some(dir) => dir,
         None => {
@@ -127,7 +130,7 @@ fn handle_intercept(queue_manager: &Arc<QueueManager>) -> bool {
     );
 
     let qm = Arc::clone(queue_manager);
-    tokio::spawn(async move {
+    rt_handle.spawn(async move {
         let _ = qm.add_job(src_files, dest_str, is_move).await;
     });
 

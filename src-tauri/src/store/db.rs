@@ -4,6 +4,22 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use uuid::Uuid;
 
+#[derive(Debug, Clone)]
+pub struct TransferJobSummary {
+    pub id: Uuid,
+    pub dest_dir: String,
+    pub is_move: bool,
+    pub status: JobStatus,
+    pub bytes_total: u64,
+    pub bytes_done: u64,
+    pub speed_bps: u64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub files_total: usize,
+    pub files_done: usize,
+    pub current_file: Option<String>,
+}
+
 pub struct DbManager {
     conn: Mutex<Connection>,
 }
@@ -24,12 +40,13 @@ impl DbManager {
     }
 
     fn init_tables(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
 
         let _ = conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
         ",
         );
 
@@ -91,11 +108,12 @@ impl DbManager {
     }
 
     pub fn insert_job(&self, job: &TransferJob) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.unchecked_transaction()?;
 
         let src_paths_json = serde_json::to_string(&job.src_paths).unwrap_or_default();
 
-        conn.execute(
+        tx.execute(
             "INSERT OR REPLACE INTO transfers (
                 id, src_paths, dest_dir, is_move, status, bytes_total, bytes_done, speed_bps, started_at, finished_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -113,12 +131,15 @@ impl DbManager {
             ],
         )?;
 
-        for file in &job.files {
-            conn.execute(
+        {
+            let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO transfer_files (
                     job_id, src, dest, bytes_total, bytes_done, status, hash_src, hash_dest, error
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
+            )?;
+
+            for file in &job.files {
+                stmt.execute(params![
                     job.id.to_string(),
                     file.src,
                     file.dest,
@@ -129,18 +150,30 @@ impl DbManager {
                     file.hash_src,
                     file.hash_dest,
                     file.error,
-                ],
-            )?;
+                ])?;
+            }
         }
 
+        tx.commit()?;
         Ok(())
     }
 
     pub fn update_job_progress(&self, id: Uuid, bytes_done: u64, speed_bps: u64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "UPDATE transfers SET bytes_done = ?1, speed_bps = ?2 WHERE id = ?3",
             params![bytes_done as i64, speed_bps as i64, id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_job_started(&self, id: Uuid, started_at: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let status_str = serde_json::to_string(&JobStatus::Running)
+            .unwrap_or_else(|_| "\"Running\"".to_string());
+        conn.execute(
+            "UPDATE transfers SET status = ?1, started_at = COALESCE(started_at, ?2) WHERE id = ?3",
+            params![status_str, started_at, id.to_string()],
         )?;
         Ok(())
     }
@@ -151,7 +184,7 @@ impl DbManager {
         status: JobStatus,
         finished_at: Option<i64>,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let status_str = serde_json::to_string(&status).unwrap_or_else(|_| "\"Error\"".to_string());
         conn.execute(
             "UPDATE transfers SET status = ?1, finished_at = ?2 WHERE id = ?3",
@@ -167,7 +200,7 @@ impl DbManager {
         bytes_done: u64,
         status: FileStatus,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let status_str =
             serde_json::to_string(&status).unwrap_or_else(|_| "\"Copying\"".to_string());
         conn.execute(
@@ -186,7 +219,7 @@ impl DbManager {
         hash_dest: Option<String>,
         error: Option<String>,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let status_str = serde_json::to_string(&status).unwrap_or_else(|_| "\"Done\"".to_string());
         conn.execute(
             "UPDATE transfer_files SET status = ?1, hash_src = ?2, hash_dest = ?3, error = ?4 WHERE job_id = ?5 AND src = ?6",
@@ -196,7 +229,7 @@ impl DbManager {
     }
 
     pub fn get_job(&self, id: Uuid) -> Result<Option<TransferJob>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("SELECT src_paths, dest_dir, is_move, status, bytes_total, bytes_done, speed_bps, started_at, finished_at FROM transfers WHERE id = ?1")?;
 
         let job_opt = stmt.query_row(params![id.to_string()], |row| {
@@ -252,7 +285,7 @@ impl DbManager {
 
     pub fn get_active_jobs(&self) -> Result<Vec<TransferJob>> {
         let ids = {
-            let conn = self.conn.lock().unwrap();
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let mut stmt = conn.prepare("SELECT id FROM transfers WHERE status IN ('\"Queued\"', '\"Running\"', '\"Paused\"')")?;
             let id_iter = stmt.query_map([], |row| {
                 let id_str: String = row.get(0)?;
@@ -277,6 +310,102 @@ impl DbManager {
         Ok(jobs)
     }
 
+    pub fn get_active_job_summaries(&self) -> Result<Vec<TransferJobSummary>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT
+                t.id,
+                t.dest_dir,
+                t.is_move,
+                t.status,
+                t.bytes_total,
+                t.bytes_done,
+                t.speed_bps,
+                t.started_at,
+                t.finished_at,
+                (SELECT COUNT(*) FROM transfer_files f WHERE f.job_id = t.id),
+                (SELECT COUNT(*) FROM transfer_files f WHERE f.job_id = t.id AND f.status = '\"Done\"'),
+                (SELECT f.src FROM transfer_files f WHERE f.job_id = t.id AND f.status = '\"Copying\"' LIMIT 1)
+             FROM transfers t
+             WHERE t.status IN ('\"Queued\"', '\"Running\"', '\"Paused\"')
+             ORDER BY t.rowid ASC",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            let id_str: String = row.get(0)?;
+            let id = Uuid::parse_str(&id_str).unwrap_or_else(|_| Uuid::nil());
+            let status_json: String = row.get(3)?;
+            let status: JobStatus = serde_json::from_str(&status_json)
+                .unwrap_or(JobStatus::Error("Invalid status".into()));
+            Ok(TransferJobSummary {
+                id,
+                dest_dir: row.get(1)?,
+                is_move: row.get::<_, i32>(2)? != 0,
+                status,
+                bytes_total: row.get::<_, i64>(4)? as u64,
+                bytes_done: row.get::<_, i64>(5)? as u64,
+                speed_bps: row.get::<_, i64>(6)? as u64,
+                started_at: row.get(7)?,
+                finished_at: row.get(8)?,
+                files_total: row.get::<_, i64>(9)? as usize,
+                files_done: row.get::<_, i64>(10)? as usize,
+                current_file: row.get(11)?,
+            })
+        })?;
+
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn get_history_summaries(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<TransferJobSummary>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT
+                t.id,
+                t.dest_dir,
+                t.is_move,
+                t.status,
+                t.bytes_total,
+                t.bytes_done,
+                t.speed_bps,
+                t.started_at,
+                t.finished_at,
+                (SELECT COUNT(*) FROM transfer_files f WHERE f.job_id = t.id),
+                (SELECT COUNT(*) FROM transfer_files f WHERE f.job_id = t.id AND f.status = '\"Done\"'),
+                NULL
+             FROM transfers t
+             ORDER BY COALESCE(t.started_at, t.finished_at, 0) DESC, t.rowid DESC
+             LIMIT ?1 OFFSET ?2",
+        )?;
+
+        let rows = stmt.query_map(params![limit, offset], |row| {
+            let id_str: String = row.get(0)?;
+            let id = Uuid::parse_str(&id_str).unwrap_or_else(|_| Uuid::nil());
+            let status_json: String = row.get(3)?;
+            let status: JobStatus = serde_json::from_str(&status_json)
+                .unwrap_or(JobStatus::Error("Invalid status".into()));
+            Ok(TransferJobSummary {
+                id,
+                dest_dir: row.get(1)?,
+                is_move: row.get::<_, i32>(2)? != 0,
+                status,
+                bytes_total: row.get::<_, i64>(4)? as u64,
+                bytes_done: row.get::<_, i64>(5)? as u64,
+                speed_bps: row.get::<_, i64>(6)? as u64,
+                started_at: row.get(7)?,
+                finished_at: row.get(8)?,
+                files_total: row.get::<_, i64>(9)? as usize,
+                files_done: row.get::<_, i64>(10)? as usize,
+                current_file: row.get(11)?,
+            })
+        })?;
+
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
     pub fn get_history(&self, limit: u32, offset: u32) -> Result<Vec<TransferJob>> {
         let ids = self.get_history_ids(limit, offset)?;
         let mut jobs = Vec::new();
@@ -289,9 +418,10 @@ impl DbManager {
     }
 
     pub fn get_history_ids(&self, limit: u32, offset: u32) -> Result<Vec<Uuid>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt =
-            conn.prepare("SELECT id FROM transfers ORDER BY started_at DESC LIMIT ?1 OFFSET ?2")?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id FROM transfers ORDER BY COALESCE(started_at, finished_at, 0) DESC, rowid DESC LIMIT ?1 OFFSET ?2",
+        )?;
         let id_iter = stmt.query_map(params![limit, offset], |row| {
             let id_str: String = row.get(0)?;
             Ok(id_str)
@@ -307,7 +437,7 @@ impl DbManager {
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("SELECT value FROM settings WHERE key = ?1")?;
         let val_opt = stmt.query_row(params![key], |row| row.get::<_, String>(0));
         match val_opt {
@@ -318,7 +448,7 @@ impl DbManager {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
             params![key, value],
@@ -327,7 +457,7 @@ impl DbManager {
     }
 
     pub fn delete_job(&self, id: Uuid) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "DELETE FROM transfers WHERE id = ?1",
             params![id.to_string()],
@@ -340,7 +470,7 @@ impl DbManager {
     }
 
     pub fn clear_history(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "DELETE FROM transfers WHERE status NOT IN ('\"Queued\"', '\"Running\"', '\"Paused\"')",
             [],
@@ -353,7 +483,7 @@ impl DbManager {
     }
 
     pub fn reset_running_jobs(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("UPDATE transfers SET status = '\"Paused\"' WHERE status IN ('\"Running\"', '\"Paused\"')", [])?;
         Ok(())
     }
@@ -457,6 +587,85 @@ mod tests {
         let history = db.get_history(10, 0).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].id, job_id);
+
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn test_db_mark_job_started_and_summaries() {
+        let temp_dir = std::env::temp_dir();
+        let db_path = temp_dir.join(format!("copytej_test_summaries_{}.db", Uuid::now_v7()));
+        let db = DbManager::new(db_path.clone()).unwrap();
+
+        let job_id = Uuid::now_v7();
+        let job = TransferJob {
+            id: job_id,
+            src_paths: vec!["a.bin".into(), "b.bin".into(), "c.bin".into()],
+            dest_dir: "dest".into(),
+            is_move: false,
+            status: JobStatus::Queued,
+            files: vec![
+                TransferFile {
+                    src: "a.bin".into(),
+                    dest: "dest/a.bin".into(),
+                    bytes_total: 100,
+                    bytes_done: 100,
+                    status: FileStatus::Done,
+                    hash_src: None,
+                    hash_dest: None,
+                    error: None,
+                },
+                TransferFile {
+                    src: "b.bin".into(),
+                    dest: "dest/b.bin".into(),
+                    bytes_total: 200,
+                    bytes_done: 50,
+                    status: FileStatus::Copying,
+                    hash_src: None,
+                    hash_dest: None,
+                    error: None,
+                },
+                TransferFile {
+                    src: "c.bin".into(),
+                    dest: "dest/c.bin".into(),
+                    bytes_total: 300,
+                    bytes_done: 0,
+                    status: FileStatus::Queued,
+                    hash_src: None,
+                    hash_dest: None,
+                    error: None,
+                },
+            ],
+            bytes_total: 600,
+            bytes_done: 150,
+            speed_bps: 50,
+            started_at: None,
+            finished_at: None,
+        };
+
+        db.insert_job(&job).unwrap();
+
+        let ts = 1_700_000_000;
+        db.mark_job_started(job_id, ts).unwrap();
+
+        let loaded = db.get_job(job_id).unwrap().unwrap();
+        assert_eq!(loaded.started_at, Some(ts));
+        assert_eq!(loaded.finished_at, None);
+        assert_eq!(loaded.status, JobStatus::Running);
+
+        let active = db.get_active_job_summaries().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].files_total, 3);
+        assert_eq!(active[0].files_done, 1);
+        assert_eq!(active[0].current_file.as_deref(), Some("b.bin"));
+
+        db.update_job_status(job_id, JobStatus::Done, Some(ts + 10))
+            .unwrap();
+
+        let history = db.get_history_summaries(10, 0).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].started_at, Some(ts));
+        assert_eq!(history[0].finished_at, Some(ts + 10));
 
         let _ = std::fs::remove_file(db_path);
     }

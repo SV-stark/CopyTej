@@ -4,6 +4,25 @@ All notable changes to the CopyTej project will be documented in this file. This
 
 ---
 
+## [0.6.0] - 2026-12-01
+
+### Runtime & Transfer Engine Reliability
+* **Persistent Multi-Threaded Tokio Runtime:** Owned a single process-lifetime Tokio runtime at startup and propagated `tokio::runtime::Handle` explicitly into `QueueManager`, `pipe_server`, `interceptor`, and `CopyTejApp`, eliminating reactor panics across GPUI and Win32 threads.
+* **Debt-Based Global Rate Limiter:** Replaced the token-bucket spin-loop with a debt-based token bucket so large chunks (e.g., 4 MB buffers) never livelock when throttled below 8 MB/s.
+* **Atomic Staging & Resume Safety:** Kept `.copytej.part` staging consistent across resumes, validated partial file lengths before seeking to prevent sparse zero-filled holes, cleaned up `.copytej.part` on cancel, and directed ReFS block cloning onto the staging path with pre-sized destinations.
+* **Safe Streaming Hashing:** Replaced `unsafe` `memmap2` file mapping with safe 1 MB buffered streaming across BLAKE3 (Rayon), XXHash3, CRC32, MD5, and SHA-256.
+* **Queue & Conflict State Machine:** Added `CopyError::Paused` so paused jobs yield the queue cleanly without blocking subsequent jobs, added `cancel_job_conflicts` to unblock conflict prompts on pause/cancel, moved same-volume move renames *after* conflict resolution, fixed rename progress accounting, and propagated per-file failures to job status.
+
+### SQLite & UI Performance
+* **Transactional SQLite & `started_at` Fix:** Wrapped `insert_job` in a single SQLite transaction with prepared statements, added `PRAGMA busy_timeout = 5000`, added `mark_job_started` to persist `started_at` and fix history ordering, and replaced N+1 active/history queries with single-query `TransferJobSummary` projections.
+* **Event-Driven, Non-Blocking GPUI (`gpui-kit 0.12.0` + `gpui-fast 0.1.20`):** Removed the 500ms synchronous DB polling loop, handled `RecvError::Lagged` without dropping the event bridge, moved `rfd` file/folder/export dialogs off the UI thread, wired `enable_atomic` persistence, surfaced real queue errors, and connected the Explorer Interceptor badge to live status.
+
+### Windows IPC, Explorer Integration & Release CI
+* **Hardened Named Pipe IPC:** Added a 1 MiB payload cap (`MAX_PIPE_PAYLOAD_BYTES`), `ERROR_PIPE_BUSY` retry backoff for concurrent Explorer launches, multi-file `ConfigureNew` deduplication, and cold-start `--dest` queueing.
+* **Unified Context Menu & Pure-Rust CI / `cargo-dist` MSI:** Unified HKCU Copy + Move context menu registration (and fixed `register_context_menu.ps1`), migrated `.github/workflows/build.yml` to pure Cargo (`clippy`, `test`, `build`), and added `cargo-dist` (`v0.34.0`) Windows MSI release automation in `.github/workflows/release.yml`.
+
+---
+
 ## [0.5.0] - 2026-11-04
 
 ### Added & Architecture Overhaul

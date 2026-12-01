@@ -52,6 +52,7 @@ pub struct QueueManager {
     pub event_tx: broadcast::Sender<TransferEvent>,
     pub running_jobs: Mutex<HashSet<Uuid>>,
     notify_run: Arc<Notify>,
+    rt_handle: tokio::runtime::Handle,
 }
 
 impl QueueManager {
@@ -59,6 +60,7 @@ impl QueueManager {
         db: Arc<DbManager>,
         engine: Arc<TransferEngine>,
         conflict_manager: Arc<ConflictManager>,
+        rt_handle: tokio::runtime::Handle,
     ) -> Self {
         let (event_tx, _) = broadcast::channel(512);
         Self {
@@ -68,6 +70,7 @@ impl QueueManager {
             event_tx,
             running_jobs: Mutex::new(HashSet::default()),
             notify_run: Arc::new(Notify::new()),
+            rt_handle,
         }
     }
 
@@ -81,7 +84,7 @@ impl QueueManager {
 
     pub fn start_worker(self: Arc<Self>) {
         let manager = Arc::clone(&self);
-        tokio::spawn(async move {
+        self.rt_handle.spawn(async move {
             tracing::info!("QueueManager background worker started.");
             loop {
                 // Wait until notified or search for a queued job
@@ -93,7 +96,11 @@ impl QueueManager {
                     }
                 };
 
-                let running = manager.running_jobs.lock().unwrap().clone();
+                let running = manager
+                    .running_jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 // Sequential queue processing: wait for current running transfer to finish
                 if !running.is_empty() {
                     manager.notify_run.notified().await;
@@ -110,7 +117,11 @@ impl QueueManager {
                         job.id,
                         job.files.len()
                     );
-                    manager.running_jobs.lock().unwrap().insert(job.id);
+                    manager
+                        .running_jobs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(job.id);
 
                     // Clean up/init flags for this job
                     manager
@@ -123,7 +134,7 @@ impl QueueManager {
                         .store(false, Ordering::SeqCst);
 
                     let manager_clone = Arc::clone(&manager);
-                    tokio::spawn(async move {
+                    manager.rt_handle.spawn(async move {
                         let _ =
                             manager_clone
                                 .db
@@ -134,37 +145,32 @@ impl QueueManager {
                         });
 
                         let job_res = manager_clone.run_job(&mut job).await;
+                        let now = chrono::Utc::now().timestamp();
 
-                        let final_status = match job_res {
+                        let (final_status, finished_at) = match job_res {
                             Ok(_) => {
                                 tracing::info!("Job {} completed successfully.", job.id);
-                                JobStatus::Done
+                                (JobStatus::Done, Some(now))
+                            }
+                            Err(CopyError::Paused) => {
+                                tracing::info!("Job {} paused.", job.id);
+                                (JobStatus::Paused, None)
                             }
                             Err(CopyError::Cancelled) => {
-                                if manager_clone
-                                    .engine
-                                    .get_or_create_pause_flag(job.id)
-                                    .load(Ordering::SeqCst)
-                                {
-                                    tracing::info!("Job {} paused.", job.id);
-                                    JobStatus::Paused
-                                } else {
-                                    tracing::info!("Job {} cancelled.", job.id);
-                                    JobStatus::Canceled
-                                }
+                                tracing::info!("Job {} cancelled.", job.id);
+                                (JobStatus::Canceled, Some(now))
                             }
                             Err(e) => {
                                 let err_str = e.to_string();
                                 tracing::error!("Job {} finished with error: {}", job.id, err_str);
-                                JobStatus::Error(err_str)
+                                (JobStatus::Error(err_str), Some(now))
                             }
                         };
 
-                        let now = chrono::Utc::now().timestamp();
                         let _ = manager_clone.db.update_job_status(
                             job.id,
                             final_status.clone(),
-                            Some(now),
+                            finished_at,
                         );
                         manager_clone.emit_event(TransferEvent::StatusChanged {
                             job_id: job.id.to_string(),
@@ -174,17 +180,27 @@ impl QueueManager {
                         if let JobStatus::Done = final_status
                             && let Ok(Some(loaded_job)) = manager_clone.db.get_job(job.id)
                         {
+                            let verb = if loaded_job.is_move {
+                                "moved"
+                            } else {
+                                "copied"
+                            };
                             manager_clone.emit_event(TransferEvent::Notification {
                                 title: "Transfer Completed".to_string(),
                                 body: format!(
-                                    "Successfully copied {} items to {}",
+                                    "Successfully {} {} items to {}",
+                                    verb,
                                     loaded_job.files.len(),
                                     loaded_job.dest_dir
                                 ),
                             });
                         }
 
-                        manager_clone.running_jobs.lock().unwrap().remove(&job.id);
+                        manager_clone
+                            .running_jobs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&job.id);
                         manager_clone.engine.remove_job_flags(job.id);
                         manager_clone
                             .conflict_manager
@@ -225,50 +241,6 @@ impl QueueManager {
                     let src_path = Path::new(src_str);
                     if !src_path.exists() {
                         return Err(CopyError::NotFound(src_str.clone()));
-                    }
-
-                    let filename = src_path
-                        .file_name()
-                        .ok_or_else(|| {
-                            CopyError::Custom(format!("Invalid file name for {}", src_str))
-                        })?
-                        .to_string_lossy()
-                        .to_string();
-                    let dest_path = Path::new(&dest_dir_clone).join(&filename);
-
-                    let mut renamed = false;
-                    if is_move {
-                        let p1_abs = dunce::canonicalize(src_path)
-                            .unwrap_or_else(|_| src_path.to_path_buf());
-                        let dest_path_parent = Path::new(&dest_dir_clone);
-                        let p2_abs = dunce::canonicalize(dest_path_parent)
-                            .unwrap_or_else(|_| dest_path_parent.to_path_buf());
-                        let p1_root = p1_abs.components().next();
-                        let p2_root = p2_abs.components().next();
-                        let same_volume = p1_root.is_some() && p1_root == p2_root;
-
-                        if same_volume {
-                            if let Some(parent) = dest_path.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            if std::fs::rename(src_path, &dest_path).is_ok() {
-                                renamed = true;
-                                files.push(TransferFile {
-                                    src: src_str.clone(),
-                                    dest: dest_path.to_string_lossy().to_string(),
-                                    bytes_total: 0,
-                                    bytes_done: 0,
-                                    status: FileStatus::Done,
-                                    hash_src: None,
-                                    hash_dest: None,
-                                    error: None,
-                                });
-                            }
-                        }
-                    }
-
-                    if renamed {
-                        continue;
                     }
 
                     if src_path.is_file() {
@@ -415,6 +387,8 @@ impl QueueManager {
 
     pub fn pause_job(&self, job_id: Uuid) {
         self.engine.pause_job(job_id);
+        self.conflict_manager
+            .cancel_job_conflicts(&job_id.to_string());
         let _ = self.db.update_job_status(job_id, JobStatus::Paused, None);
         self.emit_event(TransferEvent::StatusChanged {
             job_id: job_id.to_string(),
@@ -434,6 +408,8 @@ impl QueueManager {
 
     pub fn cancel_job(&self, job_id: Uuid) {
         self.engine.cancel_job(job_id);
+        self.conflict_manager
+            .cancel_job_conflicts(&job_id.to_string());
         let _ = self.db.update_job_status(
             job_id,
             JobStatus::Canceled,
@@ -447,8 +423,7 @@ impl QueueManager {
 
     async fn run_job(&self, job: &mut TransferJob) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
-        self.db
-            .update_job_status(job.id, JobStatus::Running, Some(now))?;
+        self.db.mark_job_started(job.id, now)?;
         job.started_at = Some(now);
 
         let auto_verify = self
@@ -496,6 +471,7 @@ impl QueueManager {
             .store(speed_limit_kbps, Ordering::SeqCst);
 
         let mut overall_bytes_done = job.bytes_done;
+        let mut failed_files = 0usize;
 
         // Get fresh files list
         let db_job = self
@@ -503,8 +479,8 @@ impl QueueManager {
             .get_job(job.id)?
             .ok_or_else(|| CopyError::Custom("Job not found in database".to_string()))?;
 
-        for file_idx in 0..db_job.files.len() {
-            let mut file = db_job.files[file_idx].clone();
+        for orig_file in &db_job.files {
+            let mut file = orig_file.clone();
 
             if file.status == FileStatus::Done || file.status == FileStatus::Skipped {
                 continue;
@@ -517,6 +493,13 @@ impl QueueManager {
                 .load(Ordering::SeqCst)
             {
                 return Err(CopyError::Cancelled);
+            }
+            if self
+                .engine
+                .get_or_create_pause_flag(job.id)
+                .load(Ordering::SeqCst)
+            {
+                return Err(CopyError::Paused);
             }
 
             let src_path = Path::new(&file.src);
@@ -544,6 +527,7 @@ impl QueueManager {
                     }
                     Err(e) => {
                         let err_msg = format!("Failed to create directory: {}", e);
+                        failed_files += 1;
                         file.status = FileStatus::Error(err_msg.clone());
                         let _ = self.db.update_file_result(
                             job.id,
@@ -558,61 +542,7 @@ impl QueueManager {
                 }
             }
 
-            // Optimize same-drive moves (rename)
-            let is_rename = job.is_move && {
-                let p1_abs =
-                    std::fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
-                let p2_parent = dest_path.parent().unwrap_or(&dest_path);
-                let p2_abs =
-                    std::fs::canonicalize(p2_parent).unwrap_or_else(|_| p2_parent.to_path_buf());
-                let p1_root = p1_abs.components().next();
-                let p2_root = p2_abs.components().next();
-                p1_root.is_some() && p1_root == p2_root
-            };
-
-            if is_rename {
-                if let Some(parent) = dest_path.parent() {
-                    let _ = tokio::fs::create_dir_all(parent).await;
-                }
-
-                match std::fs::rename(src_path, &dest_path) {
-                    Ok(_) => {
-                        file.bytes_done = file.bytes_total;
-                        file.status = FileStatus::Done;
-                        let _ = self.db.update_file_progress(
-                            job.id,
-                            &file.src,
-                            file.bytes_total,
-                            FileStatus::Done,
-                        );
-                        let _ = self.db.update_file_result(
-                            job.id,
-                            &file.src,
-                            FileStatus::Done,
-                            None,
-                            None,
-                            None,
-                        );
-                        self.emit_event(TransferEvent::FileProgress {
-                            job_id: job.id.to_string(),
-                            src_path: file.src.clone(),
-                            bytes_done: file.bytes_total,
-                        });
-                        self.emit_event(TransferEvent::FileStatus {
-                            job_id: job.id.to_string(),
-                            src_path: file.src.clone(),
-                            status: "Done".to_string(),
-                        });
-                        overall_bytes_done += file.bytes_total - file.bytes_done;
-                        continue;
-                    }
-                    Err(_) => {
-                        // Fall back to copy-then-delete if rename fails
-                    }
-                }
-            }
-
-            // Resolve name conflict
+            // Resolve name conflict before any rename or copy
             if dest_path.exists() {
                 let src_meta = std::fs::metadata(src_path).map_err(|e| CopyError::IoWithPath {
                     path: file.src.clone(),
@@ -671,7 +601,7 @@ impl QueueManager {
                     Some(res) => res,
                     None => {
                         let bus = self.event_tx.clone();
-                        let res = self
+                        let res = match self
                             .conflict_manager
                             .ask_user(
                                 job.id.to_string(),
@@ -684,7 +614,27 @@ impl QueueManager {
                                     let _ = bus.send(TransferEvent::Conflict(info));
                                 },
                             )
-                            .await?;
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(e) => {
+                                if self
+                                    .engine
+                                    .get_or_create_cancel_flag(job.id)
+                                    .load(Ordering::SeqCst)
+                                {
+                                    return Err(CopyError::Cancelled);
+                                }
+                                if self
+                                    .engine
+                                    .get_or_create_pause_flag(job.id)
+                                    .load(Ordering::SeqCst)
+                                {
+                                    return Err(CopyError::Paused);
+                                }
+                                return Err(e);
+                            }
+                        };
 
                         match res {
                             ConflictResolution::OverwriteOlder => {
@@ -778,6 +728,62 @@ impl QueueManager {
                 }
             }
 
+            // Optimize same-drive moves (rename) after conflict resolution
+            let is_rename = job.is_move && {
+                let p1_abs =
+                    std::fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
+                let p2_parent = dest_path.parent().unwrap_or(&dest_path);
+                let p2_abs =
+                    std::fs::canonicalize(p2_parent).unwrap_or_else(|_| p2_parent.to_path_buf());
+                let p1_root = p1_abs.components().next();
+                let p2_root = p2_abs.components().next();
+                p1_root.is_some() && p1_root == p2_root
+            };
+
+            if is_rename {
+                if let Some(parent) = dest_path.parent() {
+                    let _ = tokio::fs::create_dir_all(parent).await;
+                }
+
+                match std::fs::rename(src_path, &dest_path) {
+                    Ok(_) => {
+                        let delta = file.bytes_total.saturating_sub(file.bytes_done);
+                        file.bytes_done = file.bytes_total;
+                        file.status = FileStatus::Done;
+                        overall_bytes_done += delta;
+                        let _ = self.db.update_file_progress(
+                            job.id,
+                            &file.src,
+                            file.bytes_total,
+                            FileStatus::Done,
+                        );
+                        let _ = self.db.update_file_result(
+                            job.id,
+                            &file.src,
+                            FileStatus::Done,
+                            None,
+                            None,
+                            None,
+                        );
+                        let _ = self.db.update_job_progress(job.id, overall_bytes_done, 0);
+                        self.emit_event(TransferEvent::FileProgress {
+                            job_id: job.id.to_string(),
+                            src_path: file.src.clone(),
+                            bytes_done: file.bytes_total,
+                        });
+                        self.emit_event(TransferEvent::FileStatus {
+                            job_id: job.id.to_string(),
+                            src_path: file.src.clone(),
+                            status: "Done".to_string(),
+                        });
+                        continue;
+                    }
+                    Err(_) => {
+                        // Fall back to copy-then-delete if rename fails
+                    }
+                }
+            }
+
             // Perform Copy
             file.status = FileStatus::Copying;
             let _ = self.db.update_file_progress(
@@ -824,22 +830,18 @@ impl QueueManager {
                     break;
                 }
 
-                while self
+                if self
                     .engine
                     .get_or_create_pause_flag(job.id)
                     .load(Ordering::SeqCst)
                 {
-                    if self
-                        .engine
-                        .get_or_create_cancel_flag(job.id)
-                        .load(Ordering::SeqCst)
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    copy_res = Err(CopyError::Paused);
+                    break;
                 }
 
-                let last_done_val = *last_file_bytes_done.lock().unwrap();
+                let last_done_val = *last_file_bytes_done
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
 
                 copy_res = copy_file_chunked(
                     src_path,
@@ -860,12 +862,15 @@ impl QueueManager {
                         let file_src = file.src.clone();
                         let file_total = file.bytes_total;
                         move |chunk_size| {
-                            let mut file_bytes = last_file_bytes_done_cb.lock().unwrap();
+                            let mut file_bytes = last_file_bytes_done_cb
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
                             *file_bytes += chunk_size;
                             let current_file_bytes = *file_bytes;
 
                             let now = Instant::now();
-                            let mut state = progress_state_cb.lock().unwrap();
+                            let mut state =
+                                progress_state_cb.lock().unwrap_or_else(|e| e.into_inner());
                             state.overall_bytes_done += chunk_size;
 
                             // Throttle file progress updates and DB writes (every 200ms or on completion)
@@ -933,7 +938,10 @@ impl QueueManager {
                 }
 
                 if let Err(ref err) = copy_res
-                    && matches!(err, CopyError::Cancelled | CopyError::SizeChanged { .. })
+                    && matches!(
+                        err,
+                        CopyError::Cancelled | CopyError::Paused | CopyError::SizeChanged { .. }
+                    )
                 {
                     break;
                 }
@@ -950,7 +958,7 @@ impl QueueManager {
                     file.bytes_done = bytes_written;
 
                     {
-                        let mut state = progress_state.lock().unwrap();
+                        let mut state = progress_state.lock().unwrap_or_else(|e| e.into_inner());
                         let actual_written_diff = bytes_written.saturating_sub(old_done);
                         let expected_overall = overall_bytes_done + actual_written_diff;
                         if state.overall_bytes_done < expected_overall {
@@ -997,6 +1005,7 @@ impl QueueManager {
                                         None,
                                     );
                                 } else {
+                                    failed_files += 1;
                                     file.status =
                                         FileStatus::Error("Checksum mismatch".to_string());
                                     let _ = self.db.update_file_result(
@@ -1010,6 +1019,7 @@ impl QueueManager {
                                 }
                             }
                             (e1, e2) => {
+                                failed_files += 1;
                                 let err_msg = format!(
                                     "Verification failed: Src: {:?}, Dest: {:?}",
                                     e1.err(),
@@ -1043,7 +1053,30 @@ impl QueueManager {
                         let _ = std::fs::remove_file(src_path);
                     }
                 }
+                Err(CopyError::Cancelled) => {
+                    return Err(CopyError::Cancelled);
+                }
+                Err(CopyError::Paused) => {
+                    let current_file_bytes = *last_file_bytes_done
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let _ = self.db.update_file_progress(
+                        job.id,
+                        &file.src,
+                        current_file_bytes,
+                        FileStatus::Copying,
+                    );
+                    let (final_overall, speed_bps) = {
+                        let state = progress_state.lock().unwrap_or_else(|e| e.into_inner());
+                        (state.overall_bytes_done, state.speed_bps)
+                    };
+                    let _ = self
+                        .db
+                        .update_job_progress(job.id, final_overall, speed_bps);
+                    return Err(CopyError::Paused);
+                }
                 Err(e) => {
+                    failed_files += 1;
                     let err_msg = e.to_string();
                     tracing::error!("File copy failed for {}: {}", file.src, err_msg);
                     file.status = FileStatus::Error(err_msg.clone());
@@ -1059,7 +1092,7 @@ impl QueueManager {
             }
 
             let (final_overall, speed_bps) = {
-                let state = progress_state.lock().unwrap();
+                let state = progress_state.lock().unwrap_or_else(|e| e.into_inner());
                 (state.overall_bytes_done, state.speed_bps)
             };
             overall_bytes_done = final_overall;
@@ -1100,15 +1133,12 @@ impl QueueManager {
             speed_bps: 0,
         });
 
-        let op_name = if job.is_move { "Move" } else { "Copy" };
-        self.emit_event(TransferEvent::Notification {
-            title: format!("CopyTej {} Completed", op_name),
-            body: format!(
-                "Finished transferring {} items to {}",
-                job.src_paths.len(),
-                job.dest_dir
-            ),
-        });
+        if failed_files > 0 {
+            return Err(CopyError::Custom(format!(
+                "{} file(s) failed during transfer",
+                failed_files
+            )));
+        }
 
         Ok(())
     }

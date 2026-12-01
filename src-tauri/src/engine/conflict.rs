@@ -31,7 +31,7 @@ pub struct ConflictInfo {
 }
 
 pub struct ConflictManager {
-    channels: Mutex<HashMap<String, oneshot::Sender<ConflictResolution>>>,
+    channels: Mutex<HashMap<String, (String, oneshot::Sender<ConflictResolution>)>>,
     job_resolutions: Mutex<HashMap<String, ConflictResolution>>,
 }
 
@@ -50,17 +50,32 @@ impl ConflictManager {
     }
 
     pub fn get_job_resolution(&self, job_id: &str) -> Option<ConflictResolution> {
-        let resolutions = self.job_resolutions.lock().unwrap();
+        let resolutions = self
+            .job_resolutions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         resolutions.get(job_id).copied()
     }
 
     pub fn set_job_resolution(&self, job_id: String, resolution: ConflictResolution) {
-        let mut resolutions = self.job_resolutions.lock().unwrap();
+        let mut resolutions = self
+            .job_resolutions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         resolutions.insert(job_id, resolution);
     }
 
+    pub fn cancel_job_conflicts(&self, job_id: &str) {
+        let mut chans = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+        chans.retain(|_, (jid, _)| jid != job_id);
+    }
+
     pub fn clear_job(&self, job_id: &str) {
-        let mut resolutions = self.job_resolutions.lock().unwrap();
+        self.cancel_job_conflicts(job_id);
+        let mut resolutions = self
+            .job_resolutions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         resolutions.remove(job_id);
     }
 
@@ -87,8 +102,8 @@ impl ConflictManager {
         let (tx, rx) = oneshot::channel();
 
         {
-            let mut chans = self.channels.lock().unwrap();
-            chans.insert(conflict_id.clone(), tx);
+            let mut chans = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+            chans.insert(conflict_id.clone(), (job_id.clone(), tx));
         }
 
         // Emit conflict event to frontend
@@ -109,7 +124,7 @@ impl ConflictManager {
 
         // Cleanup
         {
-            let mut chans = self.channels.lock().unwrap();
+            let mut chans = self.channels.lock().unwrap_or_else(|e| e.into_inner());
             chans.remove(&conflict_id);
         }
 
@@ -129,8 +144,8 @@ impl ConflictManager {
     }
 
     pub fn resolve(&self, conflict_id: &str, resolution: ConflictResolution) -> bool {
-        let mut chans = self.channels.lock().unwrap();
-        if let Some(tx) = chans.remove(conflict_id) {
+        let mut chans = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, tx)) = chans.remove(conflict_id) {
             let _ = tx.send(resolution);
             true
         } else {
@@ -187,5 +202,27 @@ mod tests {
             .await;
 
         assert_eq!(res.unwrap(), ConflictResolution::Rename);
+    }
+
+    #[tokio::test]
+    async fn test_conflict_cancel_job_conflicts_unblocks_waiter() {
+        let cm = Arc::new(ConflictManager::new());
+        let job_id = "job-cancel-789".to_string();
+        let cm_clone = Arc::clone(&cm);
+        let job_id_clone = job_id.clone();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            cm_clone.cancel_job_conflicts(&job_id_clone);
+        });
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            cm.ask_user(job_id, "file.txt".to_string(), 10, 0, 20, 0, |_| {}),
+        )
+        .await
+        .expect("ask_user timed out instead of unblocking");
+
+        assert!(matches!(res, Err(CopyError::Conflict(_))));
     }
 }

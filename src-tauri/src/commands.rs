@@ -1,7 +1,7 @@
 use crate::engine::TransferEngine;
+use crate::engine::TransferJob;
 use crate::engine::conflict::{ConflictManager, ConflictResolution};
 use crate::engine::queue::QueueManager;
-use crate::engine::{JobStatus, TransferJob};
 use crate::store::db::DbManager;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -18,42 +18,18 @@ pub async fn add_transfer_job(
         .map_err(|e| e.to_string())
 }
 
-pub fn pause_transfer_job(
-    engine: &Arc<TransferEngine>,
-    db: &Arc<DbManager>,
-    job_id: Uuid,
-) -> Result<(), String> {
-    engine.pause_job(job_id);
-    db.update_job_status(job_id, JobStatus::Paused, None)
-        .map_err(|e| e.to_string())?;
+pub fn pause_transfer_job(queue_manager: &Arc<QueueManager>, job_id: Uuid) -> Result<(), String> {
+    queue_manager.pause_job(job_id);
     Ok(())
 }
 
-pub fn resume_transfer_job(
-    engine: &Arc<TransferEngine>,
-    queue_manager: &Arc<QueueManager>,
-    db: &Arc<DbManager>,
-    job_id: Uuid,
-) -> Result<(), String> {
-    engine.resume_job(job_id);
-    db.update_job_status(job_id, JobStatus::Queued, None)
-        .map_err(|e| e.to_string())?;
-    queue_manager.trigger_worker();
+pub fn resume_transfer_job(queue_manager: &Arc<QueueManager>, job_id: Uuid) -> Result<(), String> {
+    queue_manager.resume_job(job_id);
     Ok(())
 }
 
-pub fn cancel_transfer_job(
-    engine: &Arc<TransferEngine>,
-    db: &Arc<DbManager>,
-    job_id: Uuid,
-) -> Result<(), String> {
-    engine.cancel_job(job_id);
-    db.update_job_status(
-        job_id,
-        JobStatus::Canceled,
-        Some(chrono::Utc::now().timestamp()),
-    )
-    .map_err(|e| e.to_string())?;
+pub fn cancel_transfer_job(queue_manager: &Arc<QueueManager>, job_id: Uuid) -> Result<(), String> {
+    queue_manager.cancel_job(job_id);
     Ok(())
 }
 
@@ -141,81 +117,50 @@ pub fn register_explorer_context_menu() -> Result<(), String> {
         let exe_path = std::env::current_exe()
             .map_err(|e| format!("Failed to get current executable path: {}", e))?;
         let exe_str = exe_path.to_string_lossy();
+        let icon_val = format!("{},0", exe_str);
+        let copy_cmd_val = format!("\"{}\" \"%1\"", exe_str);
+        let move_cmd_val = format!("\"{}\" -m \"%1\"", exe_str);
 
-        // Register for files (*)
-        let reg_shell_file = r"HKCU\Software\Classes\*\shell\CopyTej";
-        let reg_cmd_file = r"HKCU\Software\Classes\*\shell\CopyTej\command";
+        let roots = [
+            r"HKCU\Software\Classes\*\shell",
+            r"HKCU\Software\Classes\Directory\shell",
+        ];
+        let entries = [
+            ("CopyTejCopy", "Copy with CopyTej", copy_cmd_val.as_str()),
+            ("CopyTejMove", "Move with CopyTej", move_cmd_val.as_str()),
+        ];
 
-        let file_menu_cmd = std::process::Command::new("reg")
-            .args([
-                "add",
-                reg_shell_file,
-                "/ve",
-                "/t",
-                "REG_SZ",
-                "/d",
-                "Copy with CopyTej",
-                "/f",
-            ])
-            .output()
-            .map_err(|e| format!("Failed to run reg: {}", e))?;
-        if !file_menu_cmd.status.success() {
-            return Err("Failed to add file context menu registry key".to_string());
-        }
+        for root in roots {
+            for (subkey, label, cmd_val) in entries {
+                let menu_key = format!(r"{}\{}", root, subkey);
+                let cmd_key = format!(r"{}\command", menu_key);
 
-        let file_exe_cmd = std::process::Command::new("reg")
-            .args([
-                "add",
-                reg_cmd_file,
-                "/ve",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &format!("\"{}\" \"%1\"", exe_str),
-                "/f",
-            ])
-            .output()
-            .map_err(|e| format!("Failed to run reg: {}", e))?;
-        if !file_exe_cmd.status.success() {
-            return Err("Failed to add file command registry key".to_string());
-        }
+                let status = std::process::Command::new("reg")
+                    .args(["add", &menu_key, "/ve", "/t", "REG_SZ", "/d", label, "/f"])
+                    .output()
+                    .map_err(|e| format!("Failed to run reg: {}", e))?;
+                if !status.status.success() {
+                    return Err(format!("Failed to add context menu key {}", menu_key));
+                }
 
-        // Register for directories (Directory)
-        let reg_shell_dir = r"HKCU\Software\Classes\Directory\shell\CopyTej";
-        let reg_cmd_dir = r"HKCU\Software\Classes\Directory\shell\CopyTej\command";
+                let icon_status = std::process::Command::new("reg")
+                    .args([
+                        "add", &menu_key, "/v", "Icon", "/t", "REG_SZ", "/d", &icon_val, "/f",
+                    ])
+                    .output()
+                    .map_err(|e| format!("Failed to run reg: {}", e))?;
+                if !icon_status.status.success() {
+                    return Err(format!("Failed to set Icon on {}", menu_key));
+                }
 
-        let dir_menu_cmd = std::process::Command::new("reg")
-            .args([
-                "add",
-                reg_shell_dir,
-                "/ve",
-                "/t",
-                "REG_SZ",
-                "/d",
-                "Copy with CopyTej",
-                "/f",
-            ])
-            .output()
-            .map_err(|e| format!("Failed to run reg: {}", e))?;
-        if !dir_menu_cmd.status.success() {
-            return Err("Failed to add directory context menu registry key".to_string());
-        }
-
-        let dir_exe_cmd = std::process::Command::new("reg")
-            .args([
-                "add",
-                reg_cmd_dir,
-                "/ve",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &format!("\"{}\" \"%1\"", exe_str),
-                "/f",
-            ])
-            .output()
-            .map_err(|e| format!("Failed to run reg: {}", e))?;
-        if !dir_exe_cmd.status.success() {
-            return Err("Failed to add directory command registry key".to_string());
+                let cmd_status = std::process::Command::new("reg")
+                    .args(["add", &cmd_key, "/ve", "/t", "REG_SZ", "/d", cmd_val, "/f"])
+                    .output()
+                    .map_err(|e| format!("Failed to run reg: {}", e))?;
+                if !cmd_status.status.success() {
+                    return Err(format!("Failed to add command key {}", cmd_key));
+                }
+            }
         }
 
         Ok(())
@@ -229,16 +174,18 @@ pub fn register_explorer_context_menu() -> Result<(), String> {
 pub fn unregister_explorer_context_menu() -> Result<(), String> {
     #[cfg(windows)]
     {
-        let reg_shell_file = r"HKCU\Software\Classes\*\shell\CopyTej";
-        let reg_shell_dir = r"HKCU\Software\Classes\Directory\shell\CopyTej";
-
-        let _ = std::process::Command::new("reg")
-            .args(["delete", reg_shell_file, "/f"])
-            .output();
-
-        let _ = std::process::Command::new("reg")
-            .args(["delete", reg_shell_dir, "/f"])
-            .output();
+        let roots = [
+            r"HKCU\Software\Classes\*\shell",
+            r"HKCU\Software\Classes\Directory\shell",
+        ];
+        for root in roots {
+            for subkey in ["CopyTejCopy", "CopyTejMove", "CopyTej"] {
+                let key = format!(r"{}\{}", root, subkey);
+                let _ = std::process::Command::new("reg")
+                    .args(["delete", &key, "/f"])
+                    .output();
+            }
+        }
 
         Ok(())
     }

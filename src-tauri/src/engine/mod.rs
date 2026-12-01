@@ -88,32 +88,33 @@ impl GlobalRateLimiter {
 
     pub async fn consume(&self, amount: usize) {
         let limit = self.limit_kbps.load(Ordering::Relaxed);
-        if limit == 0 {
+        if limit == 0 || amount == 0 {
             return;
         }
 
         let limit_bytes_per_sec = (limit * 1024) as f64;
         let max_tokens = limit_bytes_per_sec * 0.5;
 
-        loop {
-            let sleep_dur = {
-                let mut state = self.state.lock().unwrap();
-                let now = Instant::now();
-                let elapsed = now.duration_since(state.last_refill).as_secs_f64();
-                state.last_refill = now;
+        let sleep_dur = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let elapsed = now.duration_since(state.last_refill).as_secs_f64();
+            state.last_refill = now;
 
-                state.tokens = (state.tokens + elapsed * limit_bytes_per_sec).min(max_tokens);
+            state.tokens = (state.tokens + elapsed * limit_bytes_per_sec).min(max_tokens);
+            state.tokens -= amount as f64;
 
-                if state.tokens >= amount as f64 {
-                    state.tokens -= amount as f64;
-                    return;
-                }
+            if state.tokens < 0.0 {
+                Some(Duration::from_secs_f64(
+                    (-state.tokens) / limit_bytes_per_sec,
+                ))
+            } else {
+                None
+            }
+        };
 
-                let needed = amount as f64 - state.tokens;
-                Duration::from_secs_f64(needed / limit_bytes_per_sec)
-            };
-
-            tokio::time::sleep(sleep_dur).await;
+        if let Some(dur) = sleep_dur {
+            tokio::time::sleep(dur).await;
         }
     }
 }
@@ -144,7 +145,7 @@ impl TransferEngine {
     }
 
     pub fn get_or_create_pause_flag(&self, job_id: Uuid) -> Arc<AtomicBool> {
-        let mut flags = self.pause_flags.lock().unwrap();
+        let mut flags = self.pause_flags.lock().unwrap_or_else(|e| e.into_inner());
         flags
             .entry(job_id)
             .or_insert_with(|| Arc::new(AtomicBool::new(false)))
@@ -152,7 +153,7 @@ impl TransferEngine {
     }
 
     pub fn get_or_create_cancel_flag(&self, job_id: Uuid) -> Arc<AtomicBool> {
-        let mut flags = self.cancel_flags.lock().unwrap();
+        let mut flags = self.cancel_flags.lock().unwrap_or_else(|e| e.into_inner());
         flags
             .entry(job_id)
             .or_insert_with(|| Arc::new(AtomicBool::new(false)))
@@ -175,8 +176,14 @@ impl TransferEngine {
     }
 
     pub fn remove_job_flags(&self, job_id: Uuid) {
-        self.pause_flags.lock().unwrap().remove(&job_id);
-        self.cancel_flags.lock().unwrap().remove(&job_id);
+        self.pause_flags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job_id);
+        self.cancel_flags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job_id);
     }
 }
 
@@ -216,6 +223,10 @@ fn try_block_clone(src_file: &std::fs::File, dest_file: &std::fs::File, len: u64
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::IO::DeviceIoControl;
     use windows::Win32::System::Ioctl::{DUPLICATE_EXTENTS_DATA, FSCTL_DUPLICATE_EXTENTS_TO_FILE};
+
+    if dest_file.set_len(len).is_err() {
+        return false;
+    }
 
     let data = DUPLICATE_EXTENTS_DATA {
         FileHandle: HANDLE(src_file.as_raw_handle() as _),
@@ -309,8 +320,25 @@ where
         })?;
     }
 
+    let actual_write_path = if enable_atomic {
+        let parent = dest_path.parent().unwrap_or_else(|| Path::new(""));
+        let file_name = dest_path.file_name().unwrap_or_default().to_string_lossy();
+        parent.join(format!("{}.copytej.part", file_name))
+    } else {
+        dest_path.to_path_buf()
+    };
+
+    let effective_start = if start_offset > 0 {
+        match tokio::fs::metadata(&actual_write_path).await {
+            Ok(meta) if meta.len() >= start_offset => start_offset,
+            _ => 0,
+        }
+    } else {
+        0
+    };
+
     #[cfg(windows)]
-    if enable_block_cloning && start_offset == 0 {
+    if enable_block_cloning && effective_start == 0 {
         if let Ok(src_meta) = std::fs::metadata(src_path) {
             let file_len = src_meta.len();
             if let Some(expected) = expected_size {
@@ -327,7 +355,7 @@ where
                     .write(true)
                     .create(true)
                     .truncate(true)
-                    .open(dest_path),
+                    .open(&actual_write_path),
             ) {
                 if try_block_clone(&src_std_file, &dest_std_file, file_len) {
                     tracing::info!("ReFS block clone succeeded for {:?}", dest_path);
@@ -360,9 +388,19 @@ where
                     if has_times {
                         let _ = dest_std_file.set_times(times);
                     }
+                    drop(dest_std_file);
 
                     let attrs = std::os::windows::fs::MetadataExt::file_attributes(&src_meta);
-                    set_win32_attributes(dest_path, attrs);
+                    set_win32_attributes(&actual_write_path, attrs);
+
+                    if enable_atomic && actual_write_path != dest_path {
+                        atomic_rename_file(&actual_write_path, dest_path).map_err(|e| {
+                            crate::errors::CopyError::IoWithPath {
+                                path: dest_path.to_string_lossy().to_string(),
+                                source: e,
+                            }
+                        })?;
+                    }
 
                     return Ok((file_len, src_hash));
                 }
@@ -398,18 +436,10 @@ where
         }
     }
 
-    let actual_write_path = if enable_atomic && start_offset == 0 {
-        let parent = dest_path.parent().unwrap_or_else(|| Path::new(""));
-        let file_name = dest_path.file_name().unwrap_or_default().to_string_lossy();
-        parent.join(format!("{}.copytej.part", file_name))
-    } else {
-        dest_path.to_path_buf()
-    };
-
     let mut dest_file = OpenOptions::new()
         .write(true)
         .create(true)
-        .truncate(start_offset == 0)
+        .truncate(effective_start == 0)
         .open(&actual_write_path)
         .await
         .map_err(|e| crate::errors::CopyError::IoWithPath {
@@ -418,16 +448,16 @@ where
         })?;
 
     // Seek if we are resuming
-    if start_offset > 0 && start_offset < file_len {
+    if effective_start > 0 && effective_start < file_len {
         src_file
-            .seek(SeekFrom::Start(start_offset))
+            .seek(SeekFrom::Start(effective_start))
             .await
             .map_err(|e| crate::errors::CopyError::IoWithPath {
                 path: src_path.to_string_lossy().to_string(),
                 source: e,
             })?;
         dest_file
-            .seek(SeekFrom::Start(start_offset))
+            .seek(SeekFrom::Start(effective_start))
             .await
             .map_err(|e| crate::errors::CopyError::IoWithPath {
                 path: actual_write_path.to_string_lossy().to_string(),
@@ -436,10 +466,10 @@ where
     }
 
     let buffer_size = get_adaptive_buffer_size(file_len);
-    let mut bytes_copied = start_offset;
+    let mut bytes_copied = effective_start;
 
-    // Initialize streaming hasher if start_offset is 0
-    let mut blake3_hasher = if start_offset == 0 {
+    // Initialize streaming hasher if effective_start is 0
+    let mut blake3_hasher = if effective_start == 0 {
         match hash_algorithm {
             Some(hasher::HashAlgorithm::Blake3) => Some(blake3::Hasher::new()),
             _ => None,
@@ -448,7 +478,7 @@ where
         None
     };
 
-    let mut xxhash_hasher = if start_offset == 0 {
+    let mut xxhash_hasher = if effective_start == 0 {
         match hash_algorithm {
             Some(hasher::HashAlgorithm::XxHash3) => Some(xxhash_rust::xxh3::Xxh3::new()),
             _ => None,
@@ -457,7 +487,7 @@ where
         None
     };
 
-    let mut md5_hasher = if start_offset == 0 {
+    let mut md5_hasher = if effective_start == 0 {
         match hash_algorithm {
             Some(hasher::HashAlgorithm::Md5) => Some(md5::Context::new()),
             _ => None,
@@ -466,7 +496,7 @@ where
         None
     };
 
-    let mut sha256_hasher = if start_offset == 0 {
+    let mut sha256_hasher = if effective_start == 0 {
         match hash_algorithm {
             Some(hasher::HashAlgorithm::Sha256) => Some(sha2::Sha256::new()),
             _ => None,
@@ -488,16 +518,13 @@ where
     let reader_src_path_str = src_path.to_string_lossy().to_string();
 
     let read_task = tokio::spawn(async move {
-        let mut read_bytes_copied = start_offset;
+        let mut read_bytes_copied = effective_start;
         while read_bytes_copied < file_len {
             if reader_cancel_flag.load(Ordering::SeqCst) {
                 return Err(crate::errors::CopyError::Cancelled);
             }
-            while reader_pause_flag.load(Ordering::SeqCst) {
-                if reader_cancel_flag.load(Ordering::SeqCst) {
-                    return Err(crate::errors::CopyError::Cancelled);
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            if reader_pause_flag.load(Ordering::SeqCst) {
+                return Err(crate::errors::CopyError::Paused);
             }
 
             let to_read = std::cmp::min(buffer_size as u64, file_len - read_bytes_copied) as usize;
@@ -529,7 +556,17 @@ where
 
     while let Some(chunk) = rx_data.recv().await {
         if cancel_flag.load(Ordering::SeqCst) {
+            read_task.abort();
+            drop(dest_file);
+            if enable_atomic && actual_write_path != dest_path {
+                let _ = tokio::fs::remove_file(&actual_write_path).await;
+            }
             return Err(crate::errors::CopyError::Cancelled);
+        }
+        if pause_flag.load(Ordering::SeqCst) {
+            read_task.abort();
+            let _ = dest_file.flush().await;
+            return Err(crate::errors::CopyError::Paused);
         }
 
         dest_file
@@ -569,6 +606,17 @@ where
 
     match read_task.await {
         Ok(Ok(())) => {}
+        Ok(Err(crate::errors::CopyError::Cancelled)) => {
+            drop(dest_file);
+            if enable_atomic && actual_write_path != dest_path {
+                let _ = tokio::fs::remove_file(&actual_write_path).await;
+            }
+            return Err(crate::errors::CopyError::Cancelled);
+        }
+        Ok(Err(crate::errors::CopyError::Paused)) => {
+            let _ = dest_file.flush().await;
+            return Err(crate::errors::CopyError::Paused);
+        }
         Ok(Err(e)) => return Err(e),
         Err(e) => return Err(crate::errors::CopyError::Join(e)),
     }
@@ -635,7 +683,7 @@ where
         }
     }
 
-    if enable_atomic && start_offset == 0 && actual_write_path != dest_path {
+    if enable_atomic && actual_write_path != dest_path {
         atomic_rename_file(&actual_write_path, dest_path).map_err(|e| {
             crate::errors::CopyError::IoWithPath {
                 path: dest_path.to_string_lossy().to_string(),
@@ -710,5 +758,112 @@ mod tests {
 
         let _ = std::fs::remove_file(&src_path);
         let _ = std::fs::remove_file(&dest_path);
+    }
+
+    #[tokio::test]
+    async fn test_rate_limiter_does_not_livelock_on_large_chunk() {
+        let limit = Arc::new(std::sync::atomic::AtomicU64::new(100)); // 100 KB/s -> max_tokens = 50 KB
+        let rate_limiter = GlobalRateLimiter::new(limit);
+
+        // 128 KB chunk > max_tokens (50 KB); previously livelocked forever
+        let res =
+            tokio::time::timeout(Duration::from_secs(3), rate_limiter.consume(128 * 1024)).await;
+        assert!(
+            res.is_ok(),
+            "rate_limiter.consume livelocked on chunk larger than max_tokens"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_atomic_pause_and_resume_completes_intact() {
+        let temp_dir = std::env::temp_dir();
+        let src_path = temp_dir.join(format!("copytej_resume_src_{}.bin", uuid::Uuid::now_v7()));
+        let dest_path = temp_dir.join(format!("copytej_resume_dest_{}.bin", uuid::Uuid::now_v7()));
+        let part_path = temp_dir.join(format!(
+            "{}.copytej.part",
+            dest_path.file_name().unwrap().to_string_lossy()
+        ));
+
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src_path, &payload).unwrap();
+
+        // Simulate a paused partial `.copytej.part` containing the first 64 KB
+        std::fs::write(&part_path, &payload[..64 * 1024]).unwrap();
+
+        let pause = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let limit = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let rate_limiter = Arc::new(GlobalRateLimiter::new(limit));
+
+        let res = copy_file_chunked(
+            &src_path,
+            &dest_path,
+            64 * 1024,
+            Some(payload.len() as u64),
+            pause,
+            cancel,
+            rate_limiter,
+            None,
+            false,
+            true,
+            |_| {},
+        )
+        .await;
+
+        assert!(res.is_ok(), "resume failed: {:?}", res.err());
+        assert!(
+            !part_path.exists(),
+            ".copytej.part should be renamed away on completion"
+        );
+        assert_eq!(std::fs::read(&dest_path).unwrap(), payload);
+
+        let _ = std::fs::remove_file(&src_path);
+        let _ = std::fs::remove_file(&dest_path);
+    }
+
+    #[tokio::test]
+    async fn test_atomic_cancel_cleans_up_part_file() {
+        let temp_dir = std::env::temp_dir();
+        let src_path = temp_dir.join(format!("copytej_cancel_src_{}.bin", uuid::Uuid::now_v7()));
+        let dest_path = temp_dir.join(format!("copytej_cancel_dest_{}.bin", uuid::Uuid::now_v7()));
+        let part_path = temp_dir.join(format!(
+            "{}.copytej.part",
+            dest_path.file_name().unwrap().to_string_lossy()
+        ));
+
+        let payload = vec![42u8; 512 * 1024];
+        std::fs::write(&src_path, &payload).unwrap();
+
+        let pause = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(true));
+        let limit = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let rate_limiter = Arc::new(GlobalRateLimiter::new(limit));
+
+        let res = copy_file_chunked(
+            &src_path,
+            &dest_path,
+            0,
+            Some(payload.len() as u64),
+            pause,
+            cancel,
+            rate_limiter,
+            None,
+            false,
+            true,
+            |_| {},
+        )
+        .await;
+
+        assert!(matches!(res, Err(crate::errors::CopyError::Cancelled)));
+        assert!(
+            !part_path.exists(),
+            ".copytej.part must be cleaned up on cancel"
+        );
+        assert!(
+            !dest_path.exists(),
+            "dest_path must not be created on cancel"
+        );
+
+        let _ = std::fs::remove_file(&src_path);
     }
 }

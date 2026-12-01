@@ -1,16 +1,24 @@
 [package]
 name = "copytej-app"
-version = "0.5.0"
+version = "0.6.0"
 description = "CopyTej — Modern Pure Rust File Transfer Utility with GPUI"
-authors = ["CopyTej Authors"]
+authors = ["SV-Stark"]
 edition = "2024"
+repository = "https://github.com/SV-stark/CopyTej"
+license = "MIT"
+
+[package.metadata.wix]
+upgrade-guid = "9163F16C-3AA0-435B-966B-0A88EFF7ED2E"
+path-guid = "4EBDA945-540A-4CF4-BBB4-E5BEA1C2D19E"
+license = false
+eula = false
 
 [lib]
 name = "copytej_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
-gpui-kit = { version = "0.9.0", features = ["gpui-fast"] }
+gpui-kit = { version = "0.12.0", features = ["gpui-fast"] }
 async-channel = "2.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
