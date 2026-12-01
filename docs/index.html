@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>CopyTej — High-Performance File Transfer Utility</title>
-  <meta name="description" content="A blazing fast, single-instance file transfer utility built with Tauri v2, React, TypeScript, and Rust. Features NTFS block cloning, dynamic rate limiting, and native Explorer integration.">
+  <meta name="description" content="A blazing-fast, single-instance Windows file transfer utility built in Pure Rust with GPUI (DirectX 12). Features atomic .copytej.part staging, debt-based rate limiting, streaming BLAKE3 verification, and Explorer Interceptor (Ctrl+Shift+V).">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -21,7 +21,7 @@
   <header class="navbar">
     <div class="nav-container">
       <div class="brand">
-        <img src="../public/logo.png" alt="CopyTej Logo" class="brand-logo" />
+        <img src="logo.png" alt="CopyTej Logo" class="brand-logo" />
         <span class="brand-name">CopyTej</span>
       </div>
       <nav class="nav-links">
@@ -44,17 +44,17 @@
   <section class="hero-section">
     <div class="container">
       <div class="badge-container">
-        <span class="hero-badge">⚡ Tauri v2 & Rust Powered</span>
-        <span class="hero-badge">🚀 v0.2.0 Release</span>
+        <span class="hero-badge">⚡ Pure Rust &amp; GPUI (DirectX 12)</span>
+        <span class="hero-badge">🚀 v0.6.0 Release</span>
       </div>
       <h1 class="hero-title">High-Performance File Transfers <br><span class="gradient-text">Without the Overhead</span></h1>
       <p class="hero-subtitle">
-        CopyTej is a modern, single-instance alternative to TeraCopy and UltraCopier. Featuring dynamic rate limiting, instant NTFS block cloning, metadata preservation, and smart retry policies.
+        CopyTej is a Pure Rust, single-instance alternative to TeraCopy and UltraCopier. Built on GPUI Kit with DirectX 12 acceleration, atomic <code>.copytej.part</code> staging, debt-based rate limiting, streaming BLAKE3 verification, and Explorer Interceptor (<code>Ctrl+Shift+V</code>).
       </p>
-      
+
       <div class="cta-container">
         <a href="https://github.com/SV-stark/CopyTej/releases/latest" target="_blank" class="btn btn-primary" id="downloadBtn">
-          <span>Download for Windows</span>
+          <span>Download MSI for Windows</span>
         </a>
         <a href="#docs" class="btn btn-secondary">
           <span>Getting Started</span>
@@ -69,14 +69,14 @@
             <span class="dot dot-y"></span>
             <span class="dot dot-g"></span>
           </div>
-          <div class="mockup-title">CopyTej Dashboard</div>
+          <div class="mockup-title">CopyTej — v0.6.0 Pure Rust (DirectX 12)</div>
         </div>
         <div class="mockup-body">
           <div class="mockup-sidebar">
-            <div class="sidebar-item active">⚡ Transfers</div>
-            <div class="sidebar-item">🧬 Pipeline Flow</div>
+            <div class="sidebar-item active">⚡ Active Transfers</div>
+            <div class="sidebar-item">➕ New Transfer</div>
             <div class="sidebar-item">🕒 History</div>
-            <div class="sidebar-item">⚙️ Settings</div>
+            <div class="sidebar-item">⚙️ Settings &amp; Explorer</div>
           </div>
           <div class="mockup-content">
             <div class="mockup-card progress-card">
@@ -101,7 +101,7 @@
                 </div>
                 <div class="stat-box">
                   <div class="stat-label">Time Remaining</div>
-                  <div class="stat-value">5 seconds</div>
+                  <div class="stat-value">ETA 00:05</div>
                 </div>
               </div>
             </div>
@@ -116,44 +116,44 @@
     <div class="container">
       <div class="section-header">
         <h2 class="section-title">Engineered for Extreme Efficiency</h2>
-        <p class="section-subtitle">Ditch slow shell copies. Replicate files directly at storage limits using custom Rust primitives.</p>
+        <p class="section-subtitle">Ditch slow shell copies and WebView wrappers. Replicate files at hardware limits in Pure Rust.</p>
       </div>
 
       <div class="features-grid">
         <div class="feature-card glass-card">
-          <div class="feature-icon">📁</div>
-          <h3 class="feature-title">NTFS/ReFS Block Cloning</h3>
-          <p class="feature-desc">Utilizes Windows reflinking (Copy-on-Write) to clone directories instantly (0ms) on same-drive volume operations with zero storage overhead.</p>
+          <div class="feature-icon">🛡️</div>
+          <h3 class="feature-title">Atomic Staging (.copytej.part)</h3>
+          <p class="feature-desc">Writes stage into temporary <code>.copytej.part</code> files and finalize via Win32 <code>MoveFileExW</code> with write-through after verification, cleaning up automatically on cancel.</p>
         </div>
 
         <div class="feature-card glass-card">
           <div class="feature-icon">🏎️</div>
-          <h3 class="feature-title">Dynamic Rate Limiting</h3>
-          <p class="feature-desc">Centralized dynamic token-bucket rate limiter throttles bandwidth collectively across all parallel copy jobs in real time.</p>
+          <h3 class="feature-title">Debt-Based Rate Limiter</h3>
+          <p class="feature-desc">Centralized token-bucket rate limiter throttles bandwidth smoothly across all transfers—even with 4 MB buffers at low speed limits under 8 MB/s.</p>
         </div>
 
         <div class="feature-card glass-card">
           <div class="feature-icon">🔄</div>
-          <h3 class="feature-title">Auto-Retry & Resume</h3>
-          <p class="feature-desc">Automatically retries transient I/O or network glitches (up to 3 times), resuming copying from the exact byte offset of the failure.</p>
+          <h3 class="feature-title">Auto-Retry &amp; Verified Resume</h3>
+          <p class="feature-desc">Automatically retries transient I/O errors (up to 3 attempts), resuming at the exact byte offset in <code>.copytej.part</code> with source size-change validation.</p>
         </div>
 
         <div class="feature-card glass-card">
-          <div class="feature-icon">📊</div>
-          <h3 class="feature-title">CSV/JSON Log Exporter</h3>
-          <p class="feature-desc">Export detailed transfer reports listing copy status, sizes, duration, file paths, checksum matches, and error logs.</p>
+          <div class="feature-icon">🔐</div>
+          <h3 class="feature-title">Streaming Checksum Verification</h3>
+          <p class="feature-desc">Safe buffered streaming verification supporting BLAKE3 (Rayon), XXHash3, CRC32, MD5, and SHA-256—with CSV/JSON transfer report export.</p>
         </div>
 
         <div class="feature-card glass-card">
-          <div class="feature-icon">🎵</div>
-          <h3 class="feature-title">Synthetic Audio Chimes</h3>
-          <p class="feature-desc">Plays synthetic completion sounds synthesized dynamically using the HTML5 Web Audio API, with a toggle switch in settings.</p>
+          <div class="feature-icon">🖱️</div>
+          <h3 class="feature-title">Explorer Interceptor (Ctrl+Shift+V)</h3>
+          <p class="feature-desc">Copy or cut files in Windows Explorer and press <code>Ctrl+Shift+V</code> to resolve the active folder via COM automation, plus native HKCU Copy &amp; Move context menus.</p>
         </div>
 
         <div class="feature-card glass-card">
           <div class="feature-icon">🎯</div>
-          <h3 class="feature-title">Smart Overwrite Logic</h3>
-          <p class="feature-desc">Resolve file conflicts with side-by-side comparison cards. Supports Overwrite Older, Skip Same Size/Date, and Auto-Rename.</p>
+          <h3 class="feature-title">Smart Overwrite &amp; ReFS Cloning</h3>
+          <p class="feature-desc">Interactive conflict resolution (Overwrite, Skip, Auto-Rename, Overwrite Older, Skip Same Size/Date) alongside ReFS block cloning and same-volume move renames.</p>
         </div>
       </div>
     </div>
@@ -164,7 +164,7 @@
     <div class="container">
       <div class="section-header">
         <h2 class="section-title">Speed Comparisons</h2>
-        <p class="section-subtitle">How CopyTej stacks up when transferring a 10 GB file container on an NTFS SSD partition.</p>
+        <p class="section-subtitle">How CopyTej stacks up when transferring a 10 GB file container on an NTFS/ReFS SSD partition.</p>
       </div>
 
       <div class="speed-flex">
@@ -185,30 +185,30 @@
             </div>
           </div>
           <div class="bar-group">
-            <div class="bar-label">CopyTej (Block Cloning)</div>
+            <div class="bar-label">CopyTej (Block Cloning / Rename)</div>
             <div class="bar-wrapper">
               <div class="bar-fill bar-copytej" style="width: 5%;"></div>
               <span class="bar-value" style="color: var(--accent-cyan); font-weight: 700;">0.01s (Instant)</span>
             </div>
           </div>
           <p style="font-size: 0.85rem; color: var(--text-muted); margin-top: 24px; line-height: 1.5;">
-            * Same-volume transfers leverage instant reflinking (NTFS Copy-on-Write block cloning), bypassing traditional I/O entirely.
+            * Same-volume moves and ReFS reflinks bypass full data copying entirely while preserving timestamps and attributes.
           </p>
         </div>
 
         <div class="speed-content">
-          <h3>No Double-Reading. No Disk Lockups.</h3>
+          <h3>No Double-Reading. No UI Stalls.</h3>
           <p>
-            CopyTej uses a Tokio double-buffering pipe that decouples reading and writing. The writer runs concurrently on a separate worker thread, maintaining maximum disk saturation without locking Windows file systems.
+            CopyTej decouples disk reads and writes across an async double-buffered channel with adaptive 64 KB–4 MB buffer pooling, while SQLite WAL summaries and event-driven GPUI rendering keep the interface responsive at 120+ FPS.
           </p>
           <div class="metric-grid">
             <div class="metric-card">
               <div class="metric-number">&lt; 0.1s</div>
-              <div class="metric-label">Same-Drive 100GB Copy</div>
+              <div class="metric-label">Same-Volume Move / Reflink</div>
             </div>
             <div class="metric-number-card">
               <div class="metric-number">4x</div>
-              <div class="metric-label">Faster hashing via Blake3</div>
+              <div class="metric-label">Faster hashing via BLAKE3</div>
             </div>
           </div>
         </div>
@@ -228,11 +228,11 @@
         <div id="demoNotification" class="demo-notification">
           Conflict Resolved! Applied Overwrite strategy.
         </div>
-        
+
         <div class="conflict-header-title">
           ⚠️ File Collision: <span>backup_config.json</span>
         </div>
-        
+
         <div class="demo-cards-container">
           <div class="demo-card source">
             <div class="card-badge">Source File (Incoming)</div>
@@ -249,20 +249,11 @@
           </div>
         </div>
 
-        <div class="demo-actions" style="margin-bottom: 24px;">
+        <div class="demo-actions">
           <button class="demo-btn danger" onclick="resolveDemo('Overwrite')">Overwrite</button>
           <button class="demo-btn" onclick="resolveDemo('Skip')">Skip</button>
           <button class="demo-btn purple" onclick="resolveDemo('Rename')">Auto-Rename</button>
           <button class="demo-btn warning" onclick="resolveDemo('Overwrite Older')">Overwrite Older</button>
-        </div>
-
-        <!-- Chime Synthesizer Tester -->
-        <div class="sound-demo-box" style="margin-top: 32px; border-top: 1px solid var(--border-color); padding-top: 24px; text-align: center;">
-          <h4 style="color: var(--text-title); margin-bottom: 16px;">🎵 Listen to Synthetic Sound Effects</h4>
-          <div style="display: flex; justify-content: center; gap: 16px;">
-            <button class="demo-btn" onclick="playWebChime('success')" style="border-color: rgba(13, 148, 136, 0.3); color: var(--accent-cyan);">🔊 Success Chime</button>
-            <button class="demo-btn danger" onclick="playWebChime('error')">🔊 Warning Chime</button>
-          </div>
         </div>
       </div>
     </div>
@@ -279,20 +270,20 @@
       <div class="pipeline-flow glass-card">
         <div class="pipeline-step">
           <div class="step-num">1</div>
-          <h4>File Read Thread</h4>
-          <p>Tokio spawns an async task to pull chunks into a bounded double-buffer channel.</p>
+          <h4>Async Read &amp; Buffer Pool</h4>
+          <p>Tokio pulls chunks into recycled 64 KB–4 MB buffers with instant pause/cancel awareness.</p>
         </div>
         <div class="pipeline-arrow">➔</div>
         <div class="pipeline-step">
           <div class="step-num">2</div>
-          <h4>On-the-Fly Hasher</h4>
-          <p>Calculates Blake3 or XXHash checksums in memory as bytes flow through the pipe.</p>
+          <h4>Streaming Hasher &amp; Limiter</h4>
+          <p>Computes BLAKE3, XXHash3, MD5, or SHA-256 on the fly and enforces global bandwidth limits.</p>
         </div>
         <div class="pipeline-arrow">➔</div>
         <div class="pipeline-step">
           <div class="step-num">3</div>
-          <h4>File Write Thread</h4>
-          <p>Writes bytes to the target volume asynchronously while preserving metadata attributes.</p>
+          <h4>Atomic .part &amp; MoveFileExW</h4>
+          <p>Stages into <code>.copytej.part</code>, preserves timestamps &amp; attributes, and atomically commits.</p>
         </div>
       </div>
     </div>
@@ -303,28 +294,27 @@
     <div class="container">
       <div class="section-header">
         <h2 class="section-title">Getting Started</h2>
-        <p class="section-subtitle">Install, build, and configure CopyTej on your desktop.</p>
+        <p class="section-subtitle">Install the Windows MSI setup from GitHub Releases or build from source with Cargo.</p>
       </div>
 
       <div class="docs-grid">
         <div class="docs-block">
           <h3>Build from Source</h3>
-          <p>Ensure you have the Rust toolchain and Node.js installed.</p>
+          <p>Ensure you have the Rust toolchain (edition 2024, MSVC target) installed.</p>
           <div class="code-box">
             <span class="code-comment"># Clone the repository</span>
             <span class="code-line">git clone https://github.com/SV-stark/CopyTej.git</span>
-            <span class="code-comment"># Navigate and install dependencies</span>
             <span class="code-line">cd CopyTej</span>
-            <span class="code-line">npm install</span>
-            <span class="code-comment"># Launch dev server or compile production exe</span>
-            <span class="code-line">npm run tauri build</span>
+            <span class="code-comment"># Run tests &amp; build release binary</span>
+            <span class="code-line">cargo test --workspace</span>
+            <span class="code-line">cargo build --release -p copytej-app</span>
           </div>
         </div>
 
         <div class="docs-block">
           <h3>Single-Instance Named Pipe Integration</h3>
           <p>
-            CopyTej launches a background named pipe server at <code>\\.\pipe\CopyTej</code>. Spawning a second instance (e.g. enqueuing via Explorer or terminal) serializes file specs and forwards them directly to the running instance's queue.
+            CopyTej runs a bounded (1 MiB) named pipe server at <code>\\.\pipe\CopyTej</code>. Launching a second instance from Explorer or CLI forwards paths cleanly into the running queue.
           </p>
           <div class="code-box">
             <span class="code-comment"># Send files from CLI to active CopyTej queue</span>
@@ -338,7 +328,7 @@
   <!-- Footer -->
   <footer class="footer">
     <div class="container">
-      <p>&copy; 2026 CopyTej Project. Built with Tauri, Rust, and React.</p>
+      <p>&copy; 2026 CopyTej by SV-Stark. Built in Pure Rust with GPUI.</p>
       <div class="footer-links">
         <a href="https://github.com/SV-stark/CopyTej" target="_blank">GitHub Repository</a>
         <a href="https://github.com/SV-stark/CopyTej/issues" target="_blank">Issues</a>
@@ -352,57 +342,10 @@
       const notification = document.getElementById('demoNotification');
       notification.innerText = `Conflict Resolved! Applied "${strategy}" strategy.`;
       notification.classList.add('show');
-      
+
       setTimeout(() => {
         notification.classList.remove('show');
       }, 3000);
-    }
-
-    function playWebChime(type) {
-      try {
-        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        if (type === 'success') {
-          // Play ascending major chime (C5 -> E5 -> G5 -> C6)
-          const notes = [523.25, 659.25, 783.99, 1046.50];
-          notes.forEach((freq, index) => {
-            const osc = audioCtx.createOscillator();
-            const gainNode = audioCtx.createGain();
-            
-            osc.type = 'sine';
-            osc.frequency.setValueAtTime(freq, audioCtx.currentTime + index * 0.1);
-            
-            gainNode.gain.setValueAtTime(0.15, audioCtx.currentTime + index * 0.1);
-            gainNode.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + index * 0.1 + 0.4);
-            
-            osc.connect(gainNode);
-            gainNode.connect(audioCtx.destination);
-            
-            osc.start(audioCtx.currentTime + index * 0.1);
-            osc.stop(audioCtx.currentTime + index * 0.1 + 0.4);
-          });
-        } else {
-          // Play descending minor third warning chime (Eb5 -> C5)
-          const notes = [622.25, 523.25];
-          notes.forEach((freq, index) => {
-            const osc = audioCtx.createOscillator();
-            const gainNode = audioCtx.createGain();
-            
-            osc.type = 'triangle';
-            osc.frequency.setValueAtTime(freq, audioCtx.currentTime + index * 0.15);
-            
-            gainNode.gain.setValueAtTime(0.2, audioCtx.currentTime + index * 0.15);
-            gainNode.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + index * 0.15 + 0.5);
-            
-            osc.connect(gainNode);
-            gainNode.connect(audioCtx.destination);
-            
-            osc.start(audioCtx.currentTime + index * 0.15);
-            osc.stop(audioCtx.currentTime + index * 0.15 + 0.5);
-          });
-        }
-      } catch (e) {
-        console.error("Audio Context failed:", e);
-      }
     }
   </script>
 </body>
