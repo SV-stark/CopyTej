@@ -6,72 +6,84 @@
   <img src="public/logo.png" alt="CopyTej Logo" width="160" />
 </p>
 
-**A blazing-fast, single-instance Windows file transfer utility built in Pure Rust with GPUI (`gpui-kit 0.12.0` + `gpui-fast 0.1.20` DirectX 12).**  
-*Modern hardware-accelerated alternative to TeraCopy and UltraCopier, engineered for maximum local and network transfer throughput, atomic crash-safe writes, and native Windows Explorer integration.*
+**A blazing-fast, single-instance Windows file transfer utility built in Pure Rust with GPUI (`gpui-kit 1.0.0` + `gpui-fast 0.1.23` DirectX 12).**  
+*Modern hardware-accelerated alternative to TeraCopy and UltraCopier, engineered for high local and network transfer throughput, atomic crash-safe writes, and native Windows Explorer integration.*
 
 ---
 
 [![Build & Test](https://github.com/SV-stark/CopyTej/actions/workflows/build.yml/badge.svg)](https://github.com/SV-stark/CopyTej/actions/workflows/build.yml)
 [![Latest Release (MSI)](https://img.shields.io/github/v/release/SV-stark/CopyTej?label=Download%20MSI&logo=windows&style=flat-square)](https://github.com/SV-stark/CopyTej/releases/latest)
 [![Webpage](https://img.shields.io/badge/Webpage-CopyTej%20Site-blue?logo=githubpages&style=flat-square)](https://sv-stark.github.io/CopyTej/)
+[![Wiki](https://img.shields.io/badge/Docs-Wiki%20Guide-informational?style=flat-square)](docs/wiki.md)
 
 </div>
 
 ---
 
-## 🚀 Key Features
+## Key Features (v0.7.0)
 
-* **⚡ Pure Rust DirectX 12 UI (`gpui-kit` + `gpui-fast`):** Zero WebView2, Chromium, or Node.js overhead—hardware-accelerated native rendering with event-driven updates and non-blocking OS file dialogs (`rfd`).
-* **🖱️ Windows Explorer Interceptor (`Ctrl+Shift+V`):** Copy or cut files normally in Explorer (`Ctrl+C` / `Ctrl+X`), then press `Ctrl+Shift+V` to resolve the active Explorer/Desktop directory via COM (`IShellWindows` / `IWebBrowser2`) and start transferring immediately.
-* **🛡️ Atomic Staging (`.copytej.part`) & `MoveFileExW`:** Transfers stage into `.copytej.part` and atomically rename into place (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`) after verification, with safe resume and automatic `.copytej.part` cleanup on cancel.
-* **⚡ NTFS/ReFS Block Cloning & Same-Volume Move Optimization:** Supports `FSCTL_DUPLICATE_EXTENTS_TO_FILE` reflinks on ReFS and instant same-volume `Move` renames after conflict resolution.
-* **🚀 Double-Buffered Chunked Pipeline:** Adaptive `64 KB – 4 MB` buffer pooling over Tokio channels with automatic retry/resume (up to 3 attempts) and source size-change validation.
-* **🎛️ Debt-Based Global Rate Limiter:** Token-bucket bandwidth throttling across all active transfers (including low speed limits under `8 MB/s`).
-* **🔐 Streaming Checksum Verification:** Safe buffered streaming verification supporting **BLAKE3** (Rayon-accelerated), **XXHash3**, **CRC32**, **MD5**, and **SHA-256**.
-* **🔌 Single-Instance Named Pipe IPC (`\\.\pipe\CopyTej`):** Bounded (`1 MiB`) Named Pipe server with `ERROR_PIPE_BUSY` retry so multi-file Explorer launches forward cleanly into the active instance.
-* **📂 Native HKCU Explorer Context Menu:** Registers both *"Copy with CopyTej"* and *"Move with CopyTej"* for files and directories without requiring Administrator privileges.
-* **📊 SQLite WAL Persistence & CSV/JSON Export:** Transactional SQLite (`WAL` + `busy_timeout`) job history with single-query summaries and per-job CSV/JSON report export.
+* **Pure Rust DirectX 12 UI (`gpui-kit 1.0.0` + `gpui-fast 0.1.23`):** Default `gpui-pre`, `x11`, and `web-threads` features are disabled—only `gpui-fast`, `component`, and `assets` are enabled. Modular UI under `app/src/ui/` with native `TabBar`, `Progress`, `Switch`, `Alert`, `Dialog`, and `h_resizable` components.
+* **Hybrid Small-File Parallel Worker Pool:** Copies non-conflicting small files (`< 1 MB`) concurrently (4 workers via Tokio `Semaphore` + `JoinSet`) with rolling throughput reporting, while keeping large files, moves, conflicts, and directories on the sequential pipeline.
+* **Single-Pass Inline Checksum Verification:** Computes source hashes **inline** inside the copy loop across all 5 algorithms—**BLAKE3** (Rayon), **XXHash3**, **CRC32**, **MD5**, and **SHA-256**—cutting verification read I/O in half.
+* **Symlink & NTFS Reparse Point Safety:** Uses `std::fs::symlink_metadata` (checking `is_symlink()` and Windows `FILE_ATTRIBUTE_REPARSE_POINT`) and `jwalk::WalkDir::follow_links(false)` to prevent infinite loops and accidental traversal across junctions.
+* **Atomic Staging (`.copytej.part`) & `MoveFileExW`:** Writes stage into `.copytej.part` and atomically commit (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`) after verification, with safe resume and automatic cleanup on cancel.
+* **NTFS/ReFS Block Cloning & Same-Volume Move:** Supports `FSCTL_DUPLICATE_EXTENTS_TO_FILE` reflinks on ReFS and instant same-volume `Move` renames after conflict resolution.
+* **Double-Buffered Pipeline & Debt-Based Rate Limiter:** Adaptive `64 KB – 4 MB` buffer pooling with auto-retry (up to 3 attempts), source size-change validation, and smooth global bandwidth throttling even below `8 MB/s`.
+* **Modal Side-by-Side Conflict Dialog:** Compares Source vs. Destination with *Larger / Smaller / Same size* and *Newer / Older / Same date* badges, supporting `Overwrite`, `Overwrite older`, `Skip same`, `Skip`, `Auto rename`, `Overwrite all`, and `Skip all`.
+* **History Master–Detail Inspector & Retry Failed:** Resizable split pane loading per-file details, checksum match/mismatch, and errors off the UI thread, with **Export CSV…**, **Export JSON…**, **Delete**, and one-click **Retry failed (N)**.
+* **Keyboard-First Navigation & Theme Switcher:** Full keyboard bindings (`Ctrl+1..4`, `Ctrl+N`, `Up`/`Down`/`Home`/`End`, `Space`, `Delete`, `Esc`) and a persisted **System / Light / Dark** appearance switcher in Settings.
+* **Smooth Progress & Accurate ETA:** Continuous `f32` progress values fed into GPUI Kit's animated `Progress` bar, `HH:MM:SS` formatting for transfers over an hour, ceiling rounding, and explicit `Queued` / `Calculating…` / `Finalizing…` / `Paused` states.
+* **Windows 11 Explorer Integration:**
+  * Global `Ctrl+Shift+V` interceptor resolving the **active Windows 11 tab** (`ShellTabWindowClass` + `IShellBrowser::GetWindow()`).
+  * Post-Cut clipboard cleanup (`EmptyClipboard`) after queuing an intercepted move.
+  * Optional, off-by-default Explorer-scoped **`Ctrl+V` hook** (`WH_KEYBOARD_LL`) toggleable in Settings.
+  * Native HKCU Copy & Move right-click context menu registration (no Admin required) and single-instance Named Pipe IPC (`\\.\pipe\CopyTej`, 1 MiB cap, `ERROR_PIPE_BUSY` retry).
 
 ---
 
-## 🛠️ Architecture Overview
+## Workspace Structure
 
 ```text
-                          ┌──────────────────────────┐
-                          │  Windows File Explorer   │
-                          └─────────────┬────────────┘
-                    (Context Menu / CLI)│(Ctrl+Shift+V COM Interceptor)
-                                        ▼
-                          ┌──────────────────────────┐
-                          │   CopyTej CLI / Pipe     │
-                          │  (\\.\pipe\CopyTej IPC)  │
-                          └─────────────┬────────────┘
-                                        │
-                  ┌─────────────────────┴─────────────────────┐
-                  ▼                                           ▼
-     ┌────────────────────────┐                  ┌────────────────────────┐
-     │   GPUI Kit Desktop UI  │◄── broadcast ────┤  Tokio Runtime +       │
-     │  (gpui-fast DX12, rfd) │    events        │  QueueManager / Engine │
-     └────────────┬───────────┘                  └────────────┬───────────┘
-                  │                                           │
-                  └───────────────────┬───────────────────────┘
-                                      ▼
-                         ┌────────────────────────┐
-                         │  SQLite WAL Store      │
-                         │  (Jobs, Files, Config) │
-                         └────────────────────────┘
+CopyTej/
+├── app/                   # Pure Rust GPUI desktop application (copytej-app)
+│   └── src/
+│       ├── engine/        # TransferEngine, QueueManager, ConflictManager, hasher
+│       ├── ipc/           # Bounded Named Pipe server (\\.\pipe\CopyTej)
+│       ├── store/         # SQLite WAL persistence & summaries
+│       ├── ui/            # Modular GPUI Kit views (mod, transfers, conflict_dialog, new_transfer, history, settings)
+│       ├── commands.rs    # OS dialogs (rfd), context menu registry, CSV/JSON export
+│       ├── interceptor.rs # Ctrl+Shift+V hotkey, Win11 tab resolution, opt-in Ctrl+V hook
+│       └── lib.rs         # Process-lifetime Tokio runtime & GPUI bootstrap
+├── shell-ext/             # Shell extension crate (copytej-shell)
+├── docs/                  # GitHub Pages site (index.html, style.css) & wiki.md
+├── CHANGELOG.md
+└── register_context_menu.ps1
 ```
 
 ---
 
-## 💻 Getting Started
+## Keyboard Shortcuts
 
-### 📋 Prerequisites
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl+1` – `Ctrl+4` | Switch tabs (`Active transfers`, `New transfer`, `History`, `Settings`) |
+| `Ctrl+N` | Open **New transfer** |
+| `Up` / `Down` / `Home` / `End` | Move selection in **Active transfers** or **History** |
+| `Space` | Pause or resume selected active job |
+| `Delete` | Cancel selected active job or delete selected history job |
+| `Esc` | Dismiss banner or close modal dialog |
+
+---
+
+## Getting Started
+
+### Prerequisites
 
 * **Rust Toolchain:** Installed via [rustup](https://rustup.rs/) (edition 2024, MSVC target on Windows).
+* **cargo-nextest** *(optional)*: `cargo install cargo-nextest`.
 * **cargo-dist** *(optional, for local MSI packaging)*: `cargo install cargo-dist`.
 
-### 🔧 Build & Run
+### Build & Run
 
 ```powershell
 # Clone the repository
@@ -81,9 +93,9 @@ cd CopyTej
 # Run in development
 cargo run -p copytej-app
 
-# Run tests and lints
-cargo clippy --workspace --all-targets
-cargo test --workspace
+# Lint and run tests
+cargo clippy --workspace --all-targets -- -D warnings
+cargo nextest run --workspace   # or: cargo test --workspace
 
 # Build optimized release binary
 cargo build --release -p copytej-app
@@ -91,6 +103,12 @@ cargo build --release -p copytej-app
 
 > The compiled executable is located at `target/release/copytej-app.exe`.
 
-### 📦 Windows MSI Releases
+### Windows MSI Releases
 
 Tagged releases (`v*`) are automatically built and published as Windows `.msi` installers via `cargo-dist` (`.github/workflows/release.yml`).
+
+### Documentation
+
+* **GitHub Pages:** [sv-stark.github.io/CopyTej](https://sv-stark.github.io/CopyTej/)
+* **Wiki / Technical Guide:** [docs/wiki.md](docs/wiki.md)
+* **Changelog:** [CHANGELOG.md](CHANGELOG.md)

@@ -29,13 +29,11 @@ if ($args -contains "-Unregister" -or $args -contains "/u") {
     exit
 }
 
-# Determine executable path (workspace target first, then legacy src-tauri/target)
+# Determine executable path
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $candidates = @(
     (Join-Path $scriptDir "target\release\copytej-app.exe"),
-    (Join-Path $scriptDir "target\debug\copytej-app.exe"),
-    (Join-Path $scriptDir "src-tauri\target\release\copytej-app.exe"),
-    (Join-Path $scriptDir "src-tauri\target\debug\copytej-app.exe")
+    (Join-Path $scriptDir "target\debug\copytej-app.exe")
 )
 $exePath = ""
 foreach ($candidate in $candidates) {

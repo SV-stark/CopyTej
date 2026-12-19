@@ -4,6 +4,27 @@ All notable changes to the CopyTej project will be documented in this file. This
 
 ---
 
+## [0.7.0] - 2026-12-19
+
+### Pure Rust Workspace & GPUI Kit 1.0.0 Upgrade
+* **Removed Tauri Leftovers:** Deleted unused Tauri/React/Vite config, source, and build artifacts (`package.json`, `src/`, `dist/`, `node_modules/`, `tauri.conf.json`, `capabilities/`, `gen/`, `build.rs`, `public/tauri.svg`, `public/vite.svg`), renamed `src-tauri/` to `app/`, and updated workspace, script, and editor references.
+* **Upgraded to `gpui-kit 1.0.0` (`gpui-fast 0.1.23` only):** Disabled default features to drop `gpui-pre`, `x11`, and `web-threads` while enabling `gpui-fast`, `component`, and `assets` (adding `gpui-fast-d3d11 v0.1.23`). Updated `open_window` for `'static` closure ownership, added `.with_assets(gpui_kit::assets::Assets)`, and logged window-open errors with `.detach_and_log_err(cx)`.
+
+### UI Architecture & Design Improvements
+* **Modular UI Structure:** Split the monolithic `ui.rs` into focused feature modules under `app/src/ui/` (`mod.rs`, `transfers.rs`, `conflict_dialog.rs`, `new_transfer.rs`, `history.rs`, `settings.rs`).
+* **Native GPUI Kit Components & Polish:** Replaced hand-rolled controls with `TabBar`/`Tab`, `Progress`, `Switch`, and `Alert::banner`, added semantic badge colors for `JobStatus`, disabled inapplicable actions (`Clear`, `Clear history`), switched repeated controls to allocation-free `(&str, u64)` `ElementId`s, fixed scrolling containers, and updated interface copy to sentence case with proper `…` ellipses.
+* **Modal Side-by-Side Conflict Dialog:** Upgraded conflict resolution to a real `Dialog` overlay (`window.open_dialog`) with Source vs. Destination comparison cards showing *Larger / Smaller / Same size* and *Newer / Older / Same date* badges, wired `Overwrite older` and `Skip same`, and kept an inline **Resolve…** banner if dismissed with `Esc`.
+* **History Master–Detail Inspector:** Added a resizable split view (`h_resizable` / `resizable_panel`) loading full `TransferJob` details off the UI thread, displaying per-file status, checksum match/mismatch, errors, **Export CSV…**, **Export JSON…**, **Delete**, and one-click **Retry failed (N)**.
+* **Keyboard-First Navigation & Theme Switcher:** Added `actions!` and `bind_keys` (`Ctrl+1..4`, `Ctrl+N`, `Up`/`Down`/`Home`/`End`, `Space`, `Delete`, `Esc`), plus a persisted **System / Light / Dark** appearance switcher in Settings (`theme_mode`).
+
+### Transfer Engine Enhancements
+* **Hybrid Small-File Parallel Worker Pool:** Added `copy_small_files_batch` (`tokio::sync::Semaphore` + `JoinSet`, `< 1 MB`, concurrency `4`) for non-conflicting small copy files while keeping moves, conflicts, directories, and large files on the sequential path.
+* **Single-Pass Inline `CRC32` Hashing:** Added inline `crc32_hasher` inside `copy_file_chunked` and mapped `"Crc32"` in `run_job`, completing single-pass source hashing across all 5 algorithms (`BLAKE3`, `XXHash3`, `CRC32`, `MD5`, `SHA-256`).
+* **Symlink & NTFS Reparse Point Safety:** Added `is_symlink_or_reparse` using `std::fs::symlink_metadata` (checking `is_symlink()` and Windows `FILE_ATTRIBUTE_REPARSE_POINT`) and enabled `jwalk::WalkDir::follow_links(false)` to prevent symlink loops and unintended traversal during job scanning.
+* **Windows 11 Integration & Progress/ETA Polish:** Added active tab resolution (`ShellTabWindowClass` + `IShellBrowser::GetWindow()`), post-Cut clipboard cleanup (`EmptyClipboard`), and an opt-in Explorer-scoped `Ctrl+V` hook (`WH_KEYBOARD_LL`, default off) toggleable in Settings. Passed continuous `f32` percentages into `Progress`, extracted `format_eta` (`HH:MM:SS` support, ceiling rounding, explicit job states), reported rolling speed during small-file batches, and sourced the header version badge from `env!("CARGO_PKG_VERSION")`.
+
+---
+
 ## [0.6.0] - 2026-12-01
 
 ### Runtime & Transfer Engine Reliability

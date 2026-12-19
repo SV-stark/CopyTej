@@ -1,5 +1,5 @@
 [workspace]
-members = ["src-tauri", "shell-ext"]
+members = ["app", "shell-ext"]
 resolver = "2"
 
 # The profile that 'dist' will build with

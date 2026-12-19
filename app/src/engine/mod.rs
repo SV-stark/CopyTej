@@ -505,6 +505,15 @@ where
         None
     };
 
+    let mut crc32_hasher = if effective_start == 0 {
+        match hash_algorithm {
+            Some(hasher::HashAlgorithm::Crc32) => Some(crc32fast::Hasher::new()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     // Tokio Channel Double-Buffering with Buffer Pooling (zero allocations per chunk)
     let (tx_data, mut rx_data) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
     let (tx_recycle, mut rx_recycle) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
@@ -592,6 +601,9 @@ where
                 use sha2::Digest;
                 hasher.update(&chunk);
             }
+            if let Some(ref mut hasher) = crc32_hasher {
+                hasher.update(&chunk);
+            }
         }
 
         bytes_copied += read_bytes as u64;
@@ -638,7 +650,7 @@ where
                 .collect(),
         )
     } else {
-        None
+        crc32_hasher.map(|hasher| format!("{:08x}", hasher.finalize()))
     };
 
     // Flush destination file

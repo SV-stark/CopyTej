@@ -141,9 +141,15 @@ pub fn run() {
         crate::ipc::pipe_server::start_pipe_server(Arc::clone(&queue_manager), rt_handle.clone());
     }
 
-    // Start Windows Explorer Interceptor (Ctrl+Shift+V hotkey listener)
+    // Start Windows Explorer Interceptor (Ctrl+Shift+V hotkey + optional Ctrl+V hook)
     #[cfg(windows)]
     {
+        let ctrl_v_enabled = db
+            .get_setting("intercept_ctrl_v")
+            .unwrap_or_default()
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        crate::interceptor::set_ctrl_v_intercept_enabled(ctrl_v_enabled);
         crate::interceptor::start_interceptor(Arc::clone(&queue_manager), rt_handle.clone());
     }
 
@@ -172,38 +178,43 @@ pub fn run() {
 
     // Launch GPUI Kit application (keep `rt` alive for the entire process lifetime)
     let _rt_guard = rt;
-    gpui_kit::application().run(move |cx| {
-        gpui_kit::init(cx);
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            ui::register_keybindings(cx);
 
-        let window_bounds = Bounds::centered(None, size(px(980.0), px(700.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(window_bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("CopyTej — High-Speed File Transfer".into()),
+            let window_bounds = Bounds::centered(None, size(px(980.0), px(700.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(window_bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("CopyTej — High-Speed File Transfer".into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        };
+            };
 
-        let db_view = Arc::clone(&db);
-        let engine_view = Arc::clone(&engine);
-        let queue_manager_view = Arc::clone(&queue_manager);
-        let conflict_manager_view = Arc::clone(&conflict_manager);
-        let ui_rt_handle = rt_handle.clone();
+            let db_view = Arc::clone(&db);
+            let engine_view = Arc::clone(&engine);
+            let queue_manager_view = Arc::clone(&queue_manager);
+            let conflict_manager_view = Arc::clone(&conflict_manager);
+            let ui_rt_handle = rt_handle.clone();
 
-        let _ = gpui_kit::open_window(options, cx, |_, cx| {
-            cx.new(|cx| {
-                ui::CopyTejApp::new(
-                    db_view,
-                    engine_view,
-                    queue_manager_view,
-                    conflict_manager_view,
-                    ui_rt_handle,
-                    initial_src,
-                    initial_is_move,
-                    cx,
-                )
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| {
+                    ui::CopyTejApp::new(
+                        db_view,
+                        engine_view,
+                        queue_manager_view,
+                        conflict_manager_view,
+                        ui_rt_handle,
+                        initial_src,
+                        initial_is_move,
+                        window,
+                        cx,
+                    )
+                })
             })
+            .detach_and_log_err(cx);
         });
-    });
 }

@@ -10,8 +10,31 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, atomic::Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, Semaphore, broadcast};
 use uuid::Uuid;
+
+const SMALL_FILE_THRESHOLD: u64 = 1024 * 1024;
+const SMALL_FILE_CONCURRENCY: usize = 4;
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Returns true if `path` is a symbolic link or Windows NTFS reparse point (e.g., junction).
+pub(crate) fn is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    false
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TransferEvent {
@@ -242,6 +265,10 @@ impl QueueManager {
                     if !src_path.exists() {
                         return Err(CopyError::NotFound(src_str.clone()));
                     }
+                    if is_symlink_or_reparse(src_path) {
+                        tracing::warn!("Skipping symlink or reparse point: {}", src_str);
+                        continue;
+                    }
 
                     if src_path.is_file() {
                         let metadata =
@@ -274,9 +301,16 @@ impl QueueManager {
                             .unwrap_or_else(|| "root".to_string());
                         let root_dest = Path::new(&dest_dir_clone).join(dirname);
 
-                        for entry in jwalk::WalkDir::new(src_path) {
+                        for entry in jwalk::WalkDir::new(src_path).follow_links(false) {
                             let entry = entry.map_err(|e| CopyError::Jwalk(e.to_string()))?;
                             let path = entry.path();
+                            if is_symlink_or_reparse(&path) {
+                                tracing::warn!(
+                                    "Skipping symlink or reparse point: {}",
+                                    path.display()
+                                );
+                                continue;
+                            }
                             let relative_path = path.strip_prefix(src_path).map_err(|e| {
                                 CopyError::Custom(format!("Path prefix strip error: {}", e))
                             })?;
@@ -440,6 +474,7 @@ impl QueueManager {
             .unwrap_or("Blake3".to_string());
         let hash_algo = match hash_algo_str.as_str() {
             "XxHash3" => HashAlgorithm::XxHash3,
+            "Crc32" => HashAlgorithm::Crc32,
             "Md5" => HashAlgorithm::Md5,
             "Sha256" => HashAlgorithm::Sha256,
             _ => HashAlgorithm::Blake3,
@@ -479,7 +514,57 @@ impl QueueManager {
             .get_job(job.id)?
             .ok_or_else(|| CopyError::Custom("Job not found in database".to_string()))?;
 
+        // Hybrid fast path: copy non-conflicting small copy files in parallel
+        let mut handled_small_files: HashSet<String> = HashSet::new();
+        if !job.is_move {
+            let small_batch: Vec<TransferFile> = db_job
+                .files
+                .iter()
+                .filter(|f| {
+                    f.status == FileStatus::Queued
+                        && f.bytes_total > 0
+                        && f.bytes_total < SMALL_FILE_THRESHOLD
+                        && f.bytes_done == 0
+                        && Path::new(&f.src).is_file()
+                        && !Path::new(&f.dest).exists()
+                })
+                .cloned()
+                .collect();
+
+            if small_batch.len() > 1 {
+                for f in &small_batch {
+                    handled_small_files.insert(f.src.clone());
+                }
+                let (batch_bytes, batch_failed, aborted) = self
+                    .copy_small_files_batch(
+                        job.id,
+                        small_batch,
+                        auto_verify,
+                        hash_algo,
+                        enable_block_cloning,
+                        enable_atomic,
+                        overall_bytes_done,
+                    )
+                    .await;
+                overall_bytes_done += batch_bytes;
+                failed_files += batch_failed;
+                job.bytes_done = overall_bytes_done;
+                let _ = self.db.update_job_progress(job.id, overall_bytes_done, 0);
+                self.emit_event(TransferEvent::JobProgress {
+                    job_id: job.id.to_string(),
+                    bytes_done: overall_bytes_done,
+                    speed_bps: 0,
+                });
+                if let Some(err) = aborted {
+                    return Err(err);
+                }
+            }
+        }
+
         for orig_file in &db_job.files {
+            if handled_small_files.contains(&orig_file.src) {
+                continue;
+            }
             let mut file = orig_file.clone();
 
             if file.status == FileStatus::Done || file.status == FileStatus::Skipped {
@@ -1141,5 +1226,216 @@ impl QueueManager {
         }
 
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn copy_small_files_batch(
+        &self,
+        job_id: Uuid,
+        files: Vec<TransferFile>,
+        auto_verify: bool,
+        hash_algo: HashAlgorithm,
+        enable_block_cloning: bool,
+        enable_atomic: bool,
+        base_overall_bytes: u64,
+    ) -> (u64, usize, Option<CopyError>) {
+        let sem = Arc::new(Semaphore::new(SMALL_FILE_CONCURRENCY));
+        let cancel_flag = self.engine.get_or_create_cancel_flag(job_id);
+        let pause_flag = self.engine.get_or_create_pause_flag(job_id);
+        let overall_added = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let batch_start = Instant::now();
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for file in files {
+            let sem = Arc::clone(&sem);
+            let db = Arc::clone(&self.db);
+            let engine = Arc::clone(&self.engine);
+            let event_tx = self.event_tx.clone();
+            let cancel = Arc::clone(&cancel_flag);
+            let pause = Arc::clone(&pause_flag);
+            let overall_added_ref = Arc::clone(&overall_added);
+
+            join_set.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return (0u64, 0usize, None);
+                };
+                if cancel.load(Ordering::SeqCst) {
+                    return (0u64, 0usize, Some(CopyError::Cancelled));
+                }
+                if pause.load(Ordering::SeqCst) {
+                    return (0u64, 0usize, Some(CopyError::Paused));
+                }
+
+                let dest_path = PathBuf::from(&file.dest);
+                if let Some(parent) = dest_path.parent() {
+                    let _ = tokio::fs::create_dir_all(parent).await;
+                }
+
+                let _ = event_tx.send(TransferEvent::FileStatus {
+                    job_id: job_id.to_string(),
+                    src_path: file.src.clone(),
+                    status: "Copying".to_string(),
+                });
+
+                let res = copy_file_chunked(
+                    Path::new(&file.src),
+                    &dest_path,
+                    0,
+                    Some(file.bytes_total),
+                    pause,
+                    cancel,
+                    Arc::clone(&engine.rate_limiter),
+                    if auto_verify { Some(hash_algo) } else { None },
+                    enable_block_cloning,
+                    enable_atomic,
+                    |_| {},
+                )
+                .await;
+
+                match res {
+                    Ok((bytes_written, src_hash_opt)) => {
+                        let new_overall = base_overall_bytes
+                            + overall_added_ref.fetch_add(bytes_written, Ordering::SeqCst)
+                            + bytes_written;
+
+                        if auto_verify {
+                            let src_hash = match src_hash_opt {
+                                Some(h) => Ok(h),
+                                None => hash_file_async(file.src.clone(), hash_algo).await,
+                            };
+                            let dest_hash = hash_file_async(file.dest.clone(), hash_algo).await;
+                            match (src_hash, dest_hash) {
+                                (Ok(sh), Ok(dh)) if sh == dh => {
+                                    let _ = db.update_file_result(
+                                        job_id,
+                                        &file.src,
+                                        FileStatus::Done,
+                                        Some(sh),
+                                        Some(dh),
+                                        None,
+                                    );
+                                    let _ = event_tx.send(TransferEvent::FileStatus {
+                                        job_id: job_id.to_string(),
+                                        src_path: file.src,
+                                        status: "Done".to_string(),
+                                    });
+                                    let elapsed = batch_start.elapsed().as_secs_f64();
+                                    let speed_bps = if elapsed > 0.05 {
+                                        ((new_overall.saturating_sub(base_overall_bytes)) as f64
+                                            / elapsed)
+                                            as u64
+                                    } else {
+                                        0
+                                    };
+                                    let _ = event_tx.send(TransferEvent::JobProgress {
+                                        job_id: job_id.to_string(),
+                                        bytes_done: new_overall,
+                                        speed_bps,
+                                    });
+                                    (bytes_written, 0usize, None)
+                                }
+                                (Ok(sh), Ok(dh)) => {
+                                    let msg = "Checksum mismatch".to_string();
+                                    let _ = db.update_file_result(
+                                        job_id,
+                                        &file.src,
+                                        FileStatus::Error(msg.clone()),
+                                        Some(sh),
+                                        Some(dh),
+                                        Some(msg),
+                                    );
+                                    (bytes_written, 1usize, None)
+                                }
+                                (e1, e2) => {
+                                    let msg = format!(
+                                        "Verification failed: Src: {:?}, Dest: {:?}",
+                                        e1.err(),
+                                        e2.err()
+                                    );
+                                    let _ = db.update_file_result(
+                                        job_id,
+                                        &file.src,
+                                        FileStatus::Error(msg.clone()),
+                                        None,
+                                        None,
+                                        Some(msg),
+                                    );
+                                    (bytes_written, 1usize, None)
+                                }
+                            }
+                        } else {
+                            let _ = db.update_file_result(
+                                job_id,
+                                &file.src,
+                                FileStatus::Done,
+                                None,
+                                None,
+                                None,
+                            );
+                            let _ = event_tx.send(TransferEvent::FileStatus {
+                                job_id: job_id.to_string(),
+                                src_path: file.src,
+                                status: "Done".to_string(),
+                            });
+                            let _ = event_tx.send(TransferEvent::JobProgress {
+                                job_id: job_id.to_string(),
+                                bytes_done: new_overall,
+                                speed_bps: 0,
+                            });
+                            (bytes_written, 0usize, None)
+                        }
+                    }
+                    Err(CopyError::Cancelled) => (0u64, 0usize, Some(CopyError::Cancelled)),
+                    Err(CopyError::Paused) => (0u64, 0usize, Some(CopyError::Paused)),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        tracing::error!("Small-file copy failed for {}: {}", file.src, msg);
+                        let _ = db.update_file_result(
+                            job_id,
+                            &file.src,
+                            FileStatus::Error(msg.clone()),
+                            None,
+                            None,
+                            Some(msg),
+                        );
+                        (0u64, 1usize, None)
+                    }
+                }
+            });
+        }
+
+        let mut total_bytes = 0u64;
+        let mut total_failed = 0usize;
+        let mut aborted: Option<CopyError> = None;
+
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((bytes, failed, err)) = joined {
+                total_bytes += bytes;
+                total_failed += failed;
+                if aborted.is_none() && err.is_some() {
+                    aborted = err;
+                }
+            }
+        }
+
+        (total_bytes, total_failed, aborted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_symlink_or_reparse_regular_file() {
+        let dir = std::env::temp_dir().join(format!("copytej_symlink_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("regular.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        assert!(!is_symlink_or_reparse(&file));
+        assert!(!is_symlink_or_reparse(&dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

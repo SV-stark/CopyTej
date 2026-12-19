@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>CopyTej — High-Performance File Transfer Utility</title>
-  <meta name="description" content="A blazing-fast, single-instance Windows file transfer utility built in Pure Rust with GPUI (DirectX 12). Features atomic .copytej.part staging, debt-based rate limiting, streaming BLAKE3 verification, and Explorer Interceptor (Ctrl+Shift+V).">
+  <meta name="description" content="A blazing-fast, single-instance Windows file transfer utility built in Pure Rust with GPUI Kit 1.0.0 and gpui-fast 0.1.23 (DirectX 12). Features hybrid small-file parallel workers, atomic .copytej.part staging, single-pass BLAKE3/XXHash3/CRC32/MD5/SHA-256 verification, History inspector with Retry failed, and Windows 11 Explorer Interceptor.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -44,12 +44,12 @@
   <section class="hero-section">
     <div class="container">
       <div class="badge-container">
-        <span class="hero-badge">⚡ Pure Rust &amp; GPUI (DirectX 12)</span>
-        <span class="hero-badge">🚀 v0.6.0 Release</span>
+        <span class="hero-badge">⚡ Pure Rust &amp; GPUI Kit 1.0.0 (gpui-fast DX12)</span>
+        <span class="hero-badge">🚀 v0.7.0 Release</span>
       </div>
       <h1 class="hero-title">High-Performance File Transfers <br><span class="gradient-text">Without the Overhead</span></h1>
       <p class="hero-subtitle">
-        CopyTej is a Pure Rust, single-instance alternative to TeraCopy and UltraCopier. Built on GPUI Kit with DirectX 12 acceleration, atomic <code>.copytej.part</code> staging, debt-based rate limiting, streaming BLAKE3 verification, and Explorer Interceptor (<code>Ctrl+Shift+V</code>).
+        CopyTej is a Pure Rust, single-instance alternative to TeraCopy and UltraCopier. Built on GPUI Kit 1.0.0 (DirectX 12), featuring a hybrid small-file parallel worker pool, atomic <code>.copytej.part</code> staging, single-pass checksum verification, a resizable History inspector with one-click Retry failed, and Windows 11 tab-aware Explorer integration.
       </p>
 
       <div class="cta-container">
@@ -69,14 +69,14 @@
             <span class="dot dot-y"></span>
             <span class="dot dot-g"></span>
           </div>
-          <div class="mockup-title">CopyTej — v0.6.0 Pure Rust (DirectX 12)</div>
+          <div class="mockup-title">CopyTej — v0.7.0 Pure Rust (DirectX 12)</div>
         </div>
         <div class="mockup-body">
           <div class="mockup-sidebar">
-            <div class="sidebar-item active">⚡ Active Transfers</div>
-            <div class="sidebar-item">➕ New Transfer</div>
-            <div class="sidebar-item">🕒 History</div>
-            <div class="sidebar-item">⚙️ Settings &amp; Explorer</div>
+            <div class="sidebar-item active">⚡ Active transfers</div>
+            <div class="sidebar-item">➕ New transfer</div>
+            <div class="sidebar-item">🕒 History &amp; inspector</div>
+            <div class="sidebar-item">⚙️ Settings &amp; theme</div>
           </div>
           <div class="mockup-content">
             <div class="mockup-card progress-card">
@@ -128,32 +128,32 @@
 
         <div class="feature-card glass-card">
           <div class="feature-icon">🏎️</div>
-          <h3 class="feature-title">Debt-Based Rate Limiter</h3>
-          <p class="feature-desc">Centralized token-bucket rate limiter throttles bandwidth smoothly across all transfers—even with 4 MB buffers at low speed limits under 8 MB/s.</p>
+          <h3 class="feature-title">Hybrid Parallel Small-File Pool</h3>
+          <p class="feature-desc">Copies non-conflicting small files (&lt; 1 MB) concurrently via a bounded Tokio worker pool while keeping large files, moves, and conflicts sequential with smooth debt-based throttling.</p>
         </div>
 
         <div class="feature-card glass-card">
           <div class="feature-icon">🔄</div>
-          <h3 class="feature-title">Auto-Retry &amp; Verified Resume</h3>
-          <p class="feature-desc">Automatically retries transient I/O errors (up to 3 attempts), resuming at the exact byte offset in <code>.copytej.part</code> with source size-change validation.</p>
+          <h3 class="feature-title">History Inspector &amp; Retry Failed</h3>
+          <p class="feature-desc">Resizable master–detail History pane shows per-file status, checksum match/mismatch, and errors—with CSV/JSON export and one-click <strong>Retry failed</strong> re-queueing.</p>
         </div>
 
         <div class="feature-card glass-card">
           <div class="feature-icon">🔐</div>
-          <h3 class="feature-title">Streaming Checksum Verification</h3>
-          <p class="feature-desc">Safe buffered streaming verification supporting BLAKE3 (Rayon), XXHash3, CRC32, MD5, and SHA-256—with CSV/JSON transfer report export.</p>
+          <h3 class="feature-title">Single-Pass Streaming Checksums</h3>
+          <p class="feature-desc">Computes source hashes inline during copy across BLAKE3 (Rayon), XXHash3, CRC32, MD5, and SHA-256—cutting verification read I/O in half.</p>
         </div>
 
         <div class="feature-card glass-card">
           <div class="feature-icon">🖱️</div>
-          <h3 class="feature-title">Explorer Interceptor (Ctrl+Shift+V)</h3>
-          <p class="feature-desc">Copy or cut files in Windows Explorer and press <code>Ctrl+Shift+V</code> to resolve the active folder via COM automation, plus native HKCU Copy &amp; Move context menus.</p>
+          <h3 class="feature-title">Windows 11 Tab-Aware Interceptor</h3>
+          <p class="feature-desc">Press <code>Ctrl+Shift+V</code> to target the active Windows 11 Explorer tab, clear the clipboard after Cut/Move, or enable the optional Explorer-scoped <code>Ctrl+V</code> hook in Settings.</p>
         </div>
 
         <div class="feature-card glass-card">
           <div class="feature-icon">🎯</div>
-          <h3 class="feature-title">Smart Overwrite &amp; ReFS Cloning</h3>
-          <p class="feature-desc">Interactive conflict resolution (Overwrite, Skip, Auto-Rename, Overwrite Older, Skip Same Size/Date) alongside ReFS block cloning and same-volume move renames.</p>
+          <h3 class="feature-title">Modal Conflicts &amp; Symlink Safety</h3>
+          <p class="feature-desc">Side-by-side Conflict Dialog highlights Newer/Older &amp; Larger/Smaller files. Uses <code>symlink_metadata</code> and <code>follow_links(false)</code> to skip symlinks and NTFS junctions safely.</p>
         </div>
       </div>
     </div>
@@ -276,8 +276,8 @@
         <div class="pipeline-arrow">➔</div>
         <div class="pipeline-step">
           <div class="step-num">2</div>
-          <h4>Streaming Hasher &amp; Limiter</h4>
-          <p>Computes BLAKE3, XXHash3, MD5, or SHA-256 on the fly and enforces global bandwidth limits.</p>
+          <h4>Inline Hasher &amp; Rate Limiter</h4>
+          <p>Computes BLAKE3, XXHash3, CRC32, MD5, or SHA-256 in a single pass and enforces global bandwidth limits.</p>
         </div>
         <div class="pipeline-arrow">➔</div>
         <div class="pipeline-step">
@@ -305,8 +305,9 @@
             <span class="code-comment"># Clone the repository</span>
             <span class="code-line">git clone https://github.com/SV-stark/CopyTej.git</span>
             <span class="code-line">cd CopyTej</span>
-            <span class="code-comment"># Run tests &amp; build release binary</span>
-            <span class="code-line">cargo test --workspace</span>
+            <span class="code-comment"># Lint &amp; run tests</span>
+            <span class="code-line">cargo clippy --workspace --all-targets -- -D warnings</span>
+            <span class="code-line">cargo nextest run --workspace</span>
             <span class="code-line">cargo build --release -p copytej-app</span>
           </div>
         </div>
@@ -331,6 +332,7 @@
       <p>&copy; 2026 CopyTej by SV-Stark. Built in Pure Rust with GPUI.</p>
       <div class="footer-links">
         <a href="https://github.com/SV-stark/CopyTej" target="_blank">GitHub Repository</a>
+        <a href="https://github.com/SV-stark/CopyTej/blob/main/docs/wiki.md" target="_blank">Wiki Guide</a>
         <a href="https://github.com/SV-stark/CopyTej/issues" target="_blank">Issues</a>
         <a href="https://github.com/SV-stark/CopyTej/releases" target="_blank">Releases</a>
       </div>
