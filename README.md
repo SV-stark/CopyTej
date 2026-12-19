@@ -12,7 +12,7 @@
 ---
 
 [![Build & Test](https://github.com/SV-stark/CopyTej/actions/workflows/build.yml/badge.svg)](https://github.com/SV-stark/CopyTej/actions/workflows/build.yml)
-[![Latest Release (MSI)](https://img.shields.io/github/v/release/SV-stark/CopyTej?label=Download%20MSI&logo=windows&style=flat-square)](https://github.com/SV-stark/CopyTej/releases/latest)
+[![Latest Release](https://img.shields.io/github/v/release/SV-stark/CopyTej?label=Download%20Setup&logo=windows&style=flat-square)](https://github.com/SV-stark/CopyTej/releases/latest)
 [![Webpage](https://img.shields.io/badge/Webpage-CopyTej%20Site-blue?logo=githubpages&style=flat-square)](https://sv-stark.github.io/CopyTej/)
 [![Wiki](https://img.shields.io/badge/Docs-Wiki%20Guide-informational?style=flat-square)](docs/wiki.md)
 
@@ -20,7 +20,7 @@
 
 ---
 
-## Key Features (v0.7.0)
+## Key Features (v0.7.1)
 
 * **Pure Rust DirectX 12 UI (`gpui-kit 1.0.0` + `gpui-fast 0.1.23`):** Default `gpui-pre`, `x11`, and `web-threads` features are disabled—only `gpui-fast`, `component`, and `assets` are enabled. Modular UI under `app/src/ui/` with native `TabBar`, `Progress`, `Switch`, `Alert`, `Dialog`, and `h_resizable` components.
 * **Hybrid Small-File Parallel Worker Pool:** Copies non-conflicting small files (`< 1 MB`) concurrently (4 workers via Tokio `Semaphore` + `JoinSet`) with rolling throughput reporting, while keeping large files, moves, conflicts, and directories on the sequential pipeline.
@@ -31,7 +31,8 @@
 * **Double-Buffered Pipeline & Debt-Based Rate Limiter:** Adaptive `64 KB – 4 MB` buffer pooling with auto-retry (up to 3 attempts), source size-change validation, and smooth global bandwidth throttling even below `8 MB/s`.
 * **Modal Side-by-Side Conflict Dialog:** Compares Source vs. Destination with *Larger / Smaller / Same size* and *Newer / Older / Same date* badges, supporting `Overwrite`, `Overwrite older`, `Skip same`, `Skip`, `Auto rename`, `Overwrite all`, and `Skip all`.
 * **History Master–Detail Inspector & Retry Failed:** Resizable split pane loading per-file details, checksum match/mismatch, and errors off the UI thread, with **Export CSV…**, **Export JSON…**, **Delete**, and one-click **Retry failed (N)**.
-* **Keyboard-First Navigation & Theme Switcher:** Full keyboard bindings (`Ctrl+1..4`, `Ctrl+N`, `Up`/`Down`/`Home`/`End`, `Space`, `Delete`, `Esc`) and a persisted **System / Light / Dark** appearance switcher in Settings.
+* **Velopack Setup & Auto-Updates:** Ships zero-admin per-user `CopyTej-win-Setup.exe`, `CopyTej-win-Portable.zip`, and delta `.nupkg` updates via GitHub Actions (`.github/workflows/velopack.yml`). Built-in **Check for updates** / **Download & restart** in Settings (no `.deb` or `.tar.gz`).
+* **6 Distinct Theme Presets:** `System` / `Light` / `Dark` plus **Tokyo Night**, **Catppuccin**, **Nord**, **Gruvbox**, and **Solarized** with live color swatches, persisted in SQLite.
 * **Smooth Progress & Accurate ETA:** Continuous `f32` progress values fed into GPUI Kit's animated `Progress` bar, `HH:MM:SS` formatting for transfers over an hour, ceiling rounding, and explicit `Queued` / `Calculating…` / `Finalizing…` / `Paused` states.
 * **Windows 11 Explorer Integration:**
   * Global `Ctrl+Shift+V` interceptor resolving the **active Windows 11 tab** (`ShellTabWindowClass` + `IShellBrowser::GetWindow()`).
@@ -103,9 +104,12 @@ cargo build --release -p copytej-app
 
 > The compiled executable is located at `target/release/copytej-app.exe`.
 
-### Windows MSI Releases
+### Releases (Velopack)
 
-Tagged releases (`v*`) are automatically built and published as Windows `.msi` installers via `cargo-dist` (`.github/workflows/release.yml`).
+Tagged releases (`v*`) are automatically built and published via [`.github/workflows/velopack.yml`](.github/workflows/velopack.yml) producing:
+- `CopyTej-win-Setup.exe` (fast, per-user installer — no Admin required)
+- `CopyTej-win-Portable.zip`
+- Delta `.nupkg` packages & feed metadata for built-in auto-updates
 
 ### Documentation
 

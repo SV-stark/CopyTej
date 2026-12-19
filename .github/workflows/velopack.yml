@@ -1,0 +1,81 @@
+name: Velopack Setup Release
+
+permissions:
+  contents: write
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+
+jobs:
+  pack-velopack:
+    name: Build Velopack Setup & Portable (Windows)
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Enable Windows long paths
+        run: git config --global core.longpaths true
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup .NET 8 (required by vpk CLI)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install Velopack CLI (vpk)
+        run: dotnet tool update -g vpk
+
+      - name: Build CopyTej release binary
+        run: cargo build --release -p copytej-app
+
+      - name: Download previous Velopack release for delta packages
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Path velopack-out -Force | Out-Null
+          vpk download github --repoUrl "https://github.com/${{ github.repository }}" --token "${{ secrets.GITHUB_TOKEN }}" --outputDir velopack-out
+
+      - name: Stage release binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path publish -Force | Out-Null
+          Copy-Item target\release\copytej-app.exe publish\copytej-app.exe -Force
+
+      - name: Pack Velopack Setup.exe & Portable.zip
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ($tag.StartsWith("v")) {
+            $version = $tag.Substring(1)
+          } else {
+            $version = (Select-String -Path app\Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          }
+          Write-Host "Packing CopyTej v$version with Velopack..."
+          vpk pack `
+            --packId CopyTej `
+            --packVersion $version `
+            --packDir publish `
+            --mainExe copytej-app.exe `
+            --packTitle "CopyTej" `
+            --packAuthors "SV-Stark" `
+            --icon app\icons\icon.ico `
+            --outputDir velopack-out
+
+      - name: Upload Velopack artifacts to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: |
+            velopack-out/*

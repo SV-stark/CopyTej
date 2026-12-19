@@ -4,6 +4,15 @@ All notable changes to the CopyTej project will be documented in this file. This
 
 ---
 
+## [0.7.1] - 2026-12-19
+
+### Velopack Installer, Auto-Updates & Multi-Theme Support
+* **Replaced `cargo-dist` / WiX with Velopack:** Removed `dist-workspace.toml`, `.github/workflows/release.yml`, `app/wix/`, and `[package.metadata.wix]`. Added `.github/workflows/velopack.yml` to build and publish zero-admin per-user `CopyTej-win-Setup.exe`, `CopyTej-win-Portable.zip`, and delta `.nupkg` update feeds on tagged releases.
+* **Built-In Auto-Update (`velopack 1.2.161`):** Added `VelopackApp::build().run()` lifecycle hook at startup in `app/src/main.rs` and an **Updates** card in Settings with off-UI-thread **Check for updates** and **Download & restart** actions via `GithubSource` + `UpdateManager`.
+* **6 Distinct Theme Presets:** Added `app/src/ui/themes.rs` with `System` / `Light` / `Dark` plus **Tokyo Night**, **Catppuccin**, **Nord**, **Gruvbox**, and **Solarized** palettes, rendered with live color swatches in Settings and persisted in SQLite (`theme_mode`).
+
+---
+
 ## [0.7.0] - 2026-12-19
 
 ### Pure Rust Workspace & GPUI Kit 1.0.0 Upgrade

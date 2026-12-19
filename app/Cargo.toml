@@ -1,17 +1,11 @@
 [package]
 name = "copytej-app"
-version = "0.7.0"
+version = "0.7.1"
 description = "CopyTej — Modern Pure Rust File Transfer Utility with GPUI"
 authors = ["SV-Stark"]
 edition = "2024"
 repository = "https://github.com/SV-stark/CopyTej"
 license = "MIT"
-
-[package.metadata.wix]
-upgrade-guid = "9163F16C-3AA0-435B-966B-0A88EFF7ED2E"
-path-guid = "4EBDA945-540A-4CF4-BBB4-E5BEA1C2D19E"
-license = false
-eula = false
 
 [lib]
 name = "copytej_app_lib"
@@ -59,3 +53,4 @@ dunce = "1.0"
 sysinfo = "0.39"
 tracing = "0.1"
 tracing-subscriber = "0.3"
+velopack = "1.2"

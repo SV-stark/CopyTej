@@ -1,4 +1,4 @@
-# CopyTej Wiki Guide (v0.7.0)
+# CopyTej Wiki Guide (v0.7.1)
 
 > This document mirrors the recommended GitHub Wiki content for **CopyTej** (`SV-stark/CopyTej`). You can copy sections directly into your GitHub Wiki pages (`Home`, `Architecture`, `Transfer-Engine`, `Windows-Integration`, `Keyboard-Shortcuts`, `Building-and-Testing`).
 
@@ -8,7 +8,7 @@
 
 **CopyTej** is a Pure Rust, single-instance Windows file transfer utility built on **GPUI Kit 1.0.0** with the **`gpui-fast 0.1.23` (DirectX 12)** backend. Default `gpui-pre`, `x11`, and `web-threads` features are disabled.
 
-- **Current version:** `0.7.0`
+- **Current version:** `0.7.1`
 - **Rust edition:** `2024` (MSVC target on Windows)
 - **Database:** SQLite (`WAL` mode + `busy_timeout = 5000`) in `%APPDATA%\CopyTej\copytej.db`
 - **IPC:** Single-instance Named Pipe server at `\\.\pipe\CopyTej` (1 MiB cap, `ERROR_PIPE_BUSY` retry)

@@ -2,24 +2,122 @@ use super::{CopyTejApp, ThemePreference};
 use crate::commands;
 use bytesize::ByteSize;
 use gpui_kit::component::badge::Badge;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme, Selectable};
+use gpui_kit::component::{ActiveTheme, Disableable, Selectable};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+const GITHUB_REPO_URL: &str = "https://github.com/SV-stark/CopyTej";
+
 impl CopyTejApp {
+    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if self.update_checking || self.update_downloading {
+            return;
+        }
+        self.update_checking = true;
+        self.update_status = "Checking GitHub Releases…".to_string();
+        self.available_update = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let source = velopack::sources::GithubSource::new(GITHUB_REPO_URL, None, false);
+                    let manager = velopack::UpdateManager::new(source, None, None)
+                        .map_err(|e| e.to_string())?;
+                    manager.check_for_updates().map_err(|e| e.to_string())
+                })
+                .await;
+
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |this, cx| {
+                    this.update_checking = false;
+                    match result {
+                        Ok(velopack::UpdateCheck::UpdateAvailable(info)) => {
+                            let ver = info.TargetFullRelease.Version.clone();
+                            this.update_status = format!("Update available: v{}", ver);
+                            this.available_update = Some(*info);
+                        }
+                        Ok(velopack::UpdateCheck::NoUpdateAvailable) => {
+                            this.update_status =
+                                format!("Up to date (v{}).", env!("CARGO_PKG_VERSION"));
+                        }
+                        Ok(_) => {
+                            this.update_status =
+                                format!("Up to date (v{}).", env!("CARGO_PKG_VERSION"));
+                        }
+                        Err(err) => {
+                            tracing::debug!("Velopack update check unavailable: {}", err);
+                            this.update_status =
+                                "Auto-update is available in Velopack Setup builds.".to_string();
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn download_and_apply_update(&mut self, cx: &mut Context<Self>) {
+        let Some(info) = self.available_update.clone() else {
+            return;
+        };
+        if self.update_downloading {
+            return;
+        }
+        self.update_downloading = true;
+        self.update_status = format!("Downloading v{}…", info.TargetFullRelease.Version);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let source = velopack::sources::GithubSource::new(GITHUB_REPO_URL, None, false);
+                    let manager = velopack::UpdateManager::new(source, None, None)
+                        .map_err(|e| e.to_string())?;
+                    manager
+                        .download_updates(&info, None)
+                        .map_err(|e| e.to_string())?;
+                    manager
+                        .apply_updates_and_restart(&info)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |this, cx| {
+                    this.update_downloading = false;
+                    if let Err(err) = result {
+                        this.update_status = format!("Update failed: {}", err);
+                        this.status_banner = Some((format!("Update failed: {}", err), true));
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn render_settings_view(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
 
-        let theme_btn = |id: &'static str, pref: ThemePreference, label: &'static str| {
-            Button::new(id)
+        let theme_btn = |pref: ThemePreference| {
+            let mut btn = Button::new(pref.id())
                 .outline()
                 .selected(self.theme_preference == pref)
-                .label(label)
+                .label(pref.label())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.set_theme_preference(pref, window, cx);
-                }))
+                }));
+            if let Some(swatch) = pref.swatch_color() {
+                btn = btn.child(div().size_2p5().rounded_full().bg(swatch));
+            }
+            btn
         };
 
         div()
@@ -62,11 +160,10 @@ impl CopyTejApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .child(theme_btn("theme-system", ThemePreference::System, "System"))
-                            .child(theme_btn("theme-light", ThemePreference::Light, "Light"))
-                            .child(theme_btn("theme-dark", ThemePreference::Dark, "Dark")),
+                            .children(ThemePreference::ALL.iter().copied().map(theme_btn)),
                     ),
             )
             // Windows Explorer Interceptor Card
@@ -301,6 +398,64 @@ impl CopyTejApp {
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child("• Space: pause or resume selected job   • Delete: cancel or delete selected item   • Esc: dismiss banner"),
+                    ),
+            )
+            // Updates Card (Velopack)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.foreground)
+                            .child("Updates"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(self.update_status.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("check-updates-btn")
+                                    .outline()
+                                    .disabled(self.update_checking || self.update_downloading)
+                                    .label(if self.update_checking {
+                                        "Checking…"
+                                    } else {
+                                        "Check for updates"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.check_for_updates(cx);
+                                    })),
+                            )
+                            .when(self.available_update.is_some(), |this| {
+                                this.child(
+                                    Button::new("apply-update-btn")
+                                        .primary()
+                                        .disabled(self.update_downloading)
+                                        .label(if self.update_downloading {
+                                            "Downloading…"
+                                        } else {
+                                            "Download & restart"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.download_and_apply_update(cx);
+                                        })),
+                                )
+                            }),
                     ),
             )
             // Engine Architecture Details

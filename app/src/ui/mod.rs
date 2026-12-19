@@ -2,17 +2,20 @@ mod conflict_dialog;
 mod history;
 mod new_transfer;
 mod settings;
+mod themes;
 mod transfers;
+
+pub use themes::ThemePreference;
 
 use crate::commands;
 use crate::engine::conflict::{ConflictInfo, ConflictManager, ConflictResolution};
 use crate::engine::queue::{QueueManager, TransferEvent};
 use crate::engine::{JobStatus, TransferEngine, TransferJob};
 use crate::store::db::{DbManager, TransferJobSummary};
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::badge::Badge;
 use gpui_kit::component::tab::{Tab as TabItem, TabBar};
-use gpui_kit::component::{ActiveTheme, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::sync::Arc;
@@ -60,31 +63,6 @@ pub enum Tab {
     Settings,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThemePreference {
-    System,
-    Light,
-    Dark,
-}
-
-impl ThemePreference {
-    fn from_setting(val: Option<&str>) -> Self {
-        match val {
-            Some("light") => Self::Light,
-            Some("dark") => Self::Dark,
-            _ => Self::System,
-        }
-    }
-
-    fn as_setting(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::Light => "light",
-            Self::Dark => "dark",
-        }
-    }
-}
-
 pub struct CopyTejApp {
     pub(super) db: Arc<DbManager>,
     pub(super) engine: Arc<TransferEngine>,
@@ -110,6 +88,10 @@ pub struct CopyTejApp {
     pub(super) intercept_ctrl_v: bool,
     pub(super) speed_limit_kbps: u64,
     pub(super) status_banner: Option<(String, bool)>,
+    pub(super) update_status: String,
+    pub(super) update_checking: bool,
+    pub(super) update_downloading: bool,
+    pub(super) available_update: Option<velopack::UpdateInfo>,
 }
 
 impl CopyTejApp {
@@ -219,15 +201,15 @@ impl CopyTejApp {
             intercept_ctrl_v,
             speed_limit_kbps: speed_limit,
             status_banner: None,
+            update_status: format!("Current version: v{}", env!("CARGO_PKG_VERSION")),
+            update_checking: false,
+            update_downloading: false,
+            available_update: None,
         }
     }
 
     fn apply_theme(pref: ThemePreference, window: &mut Window, cx: &mut App) {
-        match pref {
-            ThemePreference::System => Theme::sync_system_appearance(Some(window), cx),
-            ThemePreference::Light => Theme::change(ThemeMode::Light, Some(window), cx),
-            ThemePreference::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
-        }
+        pref.apply(window, cx);
     }
 
     pub(super) fn set_theme_preference(
