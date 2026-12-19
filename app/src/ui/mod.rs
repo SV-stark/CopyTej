@@ -153,13 +153,27 @@ impl CopyTejApp {
             }
         });
 
-        // Spawn GPUI background event consumer
+        // Spawn GPUI background event consumer with batch draining so bursts never starve clicks.
         cx.spawn(async move |this, cx| {
-            while let Ok(event) = event_rx.recv().await {
+            while let Ok(first) = event_rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(more) = event_rx.try_recv() {
+                    batch.push(more);
+                    if batch.len() >= 256 {
+                        break;
+                    }
+                }
                 if let Some(this) = this.upgrade() {
                     this.update(cx, |this, cx| {
-                        this.handle_transfer_event(event, cx);
-                        cx.notify();
+                        let mut dirty = false;
+                        for event in batch {
+                            if this.handle_transfer_event(event, cx) {
+                                dirty = true;
+                            }
+                        }
+                        if dirty {
+                            cx.notify();
+                        }
                     });
                 } else {
                     break;
@@ -212,6 +226,30 @@ impl CopyTejApp {
         pref.apply(window, cx);
     }
 
+    pub(super) fn save_setting_bg(
+        &self,
+        key: &'static str,
+        value: impl Into<String>,
+        cx: &Context<Self>,
+    ) {
+        let engine = Arc::clone(&self.engine);
+        let db = Arc::clone(&self.db);
+        let val = value.into();
+        if key == "speed_limit_kbps" {
+            let parsed = val.parse::<u64>().unwrap_or(0);
+            engine
+                .global_speed_limit_kbps
+                .store(parsed, std::sync::atomic::Ordering::SeqCst);
+        }
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(e) = commands::set_setting(&engine, &db, key, &val) {
+                    tracing::warn!("Failed to persist setting '{}': {}", key, e);
+                }
+            })
+            .detach();
+    }
+
     pub(super) fn set_theme_preference(
         &mut self,
         pref: ThemePreference,
@@ -219,7 +257,7 @@ impl CopyTejApp {
         cx: &mut Context<Self>,
     ) {
         self.theme_preference = pref;
-        let _ = commands::set_setting(&self.engine, &self.db, "theme_mode", pref.as_setting());
+        self.save_setting_bg("theme_mode", pref.as_setting(), cx);
         Self::apply_theme(pref, window, cx);
         cx.notify();
     }
@@ -272,12 +310,13 @@ impl CopyTejApp {
         .detach();
     }
 
-    fn handle_transfer_event(&mut self, event: TransferEvent, cx: &mut Context<Self>) {
+    fn handle_transfer_event(&mut self, event: TransferEvent, cx: &mut Context<Self>) -> bool {
         match event {
             TransferEvent::Conflict(conflict) => {
                 self.active_conflict = Some(conflict);
                 self.conflict_dialog_pending = true;
                 self.active_tab = Tab::Transfers;
+                true
             }
             TransferEvent::JobProgress {
                 job_id,
@@ -290,7 +329,9 @@ impl CopyTejApp {
                 {
                     job.bytes_done = bytes_done;
                     job.speed_bps = speed_bps;
+                    return true;
                 }
+                false
             }
             TransferEvent::FileStatus {
                 job_id,
@@ -302,14 +343,18 @@ impl CopyTejApp {
                 {
                     if status == "Copying" {
                         job.current_file = Some(src_path);
+                        return true;
                     } else if status == "Done" {
                         job.files_done = (job.files_done + 1).min(job.files_total);
+                        return true;
                     }
                 }
+                false
             }
             TransferEvent::StatusChanged { .. } => {
                 self.schedule_refresh_active_jobs(cx);
                 self.schedule_refresh_history(cx);
+                true
             }
             TransferEvent::ConfigureNew { src_paths, is_move } => {
                 for path in src_paths {
@@ -320,11 +365,13 @@ impl CopyTejApp {
                 self.new_is_move = is_move;
                 self.active_tab = Tab::NewTransfer;
                 self.schedule_refresh_active_jobs(cx);
+                true
             }
             TransferEvent::Notification { title, body } => {
                 self.status_banner = Some((format!("{}: {}", title, body), false));
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -490,8 +537,7 @@ impl CopyTejApp {
                             .text_color(theme.foreground)
                             .child("CopyTej"),
                     )
-                    .child(Badge::new().child(concat!("v", env!("CARGO_PKG_VERSION"))))
-                    .child(Badge::new().child("gpui-fast DX12")),
+                    .child(Badge::new().child(concat!("v", env!("CARGO_PKG_VERSION")))),
             )
             .child(
                 div()
@@ -643,10 +689,21 @@ impl Render for CopyTejApp {
                     }
                     Tab::History => {
                         if let Some(job_id) = this.selected_history_job_id {
-                            let _ = commands::delete_job(&this.db, job_id);
                             this.selected_history_job_id = None;
                             this.selected_history_detail = None;
-                            this.schedule_refresh_history(cx);
+                            let db = Arc::clone(&this.db);
+                            cx.spawn(async move |this, cx| {
+                                let _ = cx
+                                    .background_executor()
+                                    .spawn(async move { commands::delete_job(&db, job_id) })
+                                    .await;
+                                if let Some(this) = this.upgrade() {
+                                    this.update(cx, |this, cx| {
+                                        this.schedule_refresh_history(cx);
+                                    });
+                                }
+                            })
+                            .detach();
                             cx.notify();
                         }
                     }

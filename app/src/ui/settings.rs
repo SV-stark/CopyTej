@@ -215,12 +215,7 @@ impl CopyTejApp {
                             .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                 this.intercept_ctrl_v = *checked;
                                 let val = if *checked { "true" } else { "false" };
-                                let _ = commands::set_setting(
-                                    &this.engine,
-                                    &this.db,
-                                    "intercept_ctrl_v",
-                                    val,
-                                );
+                                this.save_setting_bg("intercept_ctrl_v", val, cx);
                                 #[cfg(windows)]
                                 crate::interceptor::set_ctrl_v_intercept_enabled(*checked);
                                 cx.notify();
@@ -236,35 +231,66 @@ impl CopyTejApp {
                                 Button::new("reg-ctx-menu")
                                     .outline()
                                     .label("Register context menu")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        match commands::register_explorer_context_menu() {
-                                            Ok(_) => {
-                                                this.status_banner = Some((
-                                                    "Explorer context menu registered.".to_string(),
-                                                    false,
-                                                ))
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.spawn(async move |this, cx| {
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    commands::register_explorer_context_menu()
+                                                })
+                                                .await;
+                                            if let Some(this) = this.upgrade() {
+                                                this.update(cx, |this, cx| {
+                                                    match res {
+                                                        Ok(_) => {
+                                                            this.status_banner = Some((
+                                                                "Explorer context menu registered."
+                                                                    .to_string(),
+                                                                false,
+                                                            ))
+                                                        }
+                                                        Err(e) => {
+                                                            this.status_banner = Some((e, true))
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
                                             }
-                                            Err(e) => this.status_banner = Some((e, true)),
-                                        }
-                                        cx.notify();
+                                        })
+                                        .detach();
                                     })),
                             )
                             .child(
                                 Button::new("unreg-ctx-menu")
                                     .outline()
                                     .label("Unregister context menu")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        match commands::unregister_explorer_context_menu() {
-                                            Ok(_) => {
-                                                this.status_banner = Some((
-                                                    "Explorer context menu unregistered."
-                                                        .to_string(),
-                                                    false,
-                                                ))
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.spawn(async move |this, cx| {
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    commands::unregister_explorer_context_menu()
+                                                })
+                                                .await;
+                                            if let Some(this) = this.upgrade() {
+                                                this.update(cx, |this, cx| {
+                                                    match res {
+                                                        Ok(_) => {
+                                                            this.status_banner = Some((
+                                                                "Explorer context menu unregistered."
+                                                                    .to_string(),
+                                                                false,
+                                                            ))
+                                                        }
+                                                        Err(e) => {
+                                                            this.status_banner = Some((e, true))
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
                                             }
-                                            Err(e) => this.status_banner = Some((e, true)),
-                                        }
-                                        cx.notify();
+                                        })
+                                        .detach();
                                     })),
                             ),
                     ),
@@ -305,12 +331,7 @@ impl CopyTejApp {
                                     .label("Unlimited")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.speed_limit_kbps = 0;
-                                        let _ = commands::set_setting(
-                                            &this.engine,
-                                            &this.db,
-                                            "speed_limit_kbps",
-                                            "0",
-                                        );
+                                        this.save_setting_bg("speed_limit_kbps", "0", cx);
                                         cx.notify();
                                     })),
                             )
@@ -321,12 +342,7 @@ impl CopyTejApp {
                                     .label("10 MB/s")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.speed_limit_kbps = 10_240;
-                                        let _ = commands::set_setting(
-                                            &this.engine,
-                                            &this.db,
-                                            "speed_limit_kbps",
-                                            "10240",
-                                        );
+                                        this.save_setting_bg("speed_limit_kbps", "10240", cx);
                                         cx.notify();
                                     })),
                             )
@@ -337,12 +353,7 @@ impl CopyTejApp {
                                     .label("50 MB/s")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.speed_limit_kbps = 51_200;
-                                        let _ = commands::set_setting(
-                                            &this.engine,
-                                            &this.db,
-                                            "speed_limit_kbps",
-                                            "51200",
-                                        );
+                                        this.save_setting_bg("speed_limit_kbps", "51200", cx);
                                         cx.notify();
                                     })),
                             )
@@ -353,12 +364,7 @@ impl CopyTejApp {
                                     .label("100 MB/s")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.speed_limit_kbps = 102_400;
-                                        let _ = commands::set_setting(
-                                            &this.engine,
-                                            &this.db,
-                                            "speed_limit_kbps",
-                                            "102400",
-                                        );
+                                        this.save_setting_bg("speed_limit_kbps", "102400", cx);
                                         cx.notify();
                                     })),
                             ),

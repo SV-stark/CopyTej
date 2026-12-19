@@ -174,10 +174,21 @@ impl CopyTejApp {
                                     .disabled(self.history_jobs.is_empty())
                                     .label("Clear history")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let _ = commands::clear_history(&this.db);
                                         this.selected_history_job_id = None;
                                         this.selected_history_detail = None;
-                                        this.schedule_refresh_history(cx);
+                                        let db = Arc::clone(&this.db);
+                                        cx.spawn(async move |this, cx| {
+                                            let _ = cx
+                                                .background_executor()
+                                                .spawn(async move { commands::clear_history(&db) })
+                                                .await;
+                                            if let Some(this) = this.upgrade() {
+                                                this.update(cx, |this, cx| {
+                                                    this.schedule_refresh_history(cx);
+                                                });
+                                            }
+                                        })
+                                        .detach();
                                         cx.notify();
                                     })),
                             ),
@@ -451,12 +462,25 @@ impl CopyTejApp {
                                     .outline()
                                     .label("Delete")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = commands::delete_job(&this.db, job_id);
                                         if this.selected_history_job_id == Some(job_id) {
                                             this.selected_history_job_id = None;
                                             this.selected_history_detail = None;
                                         }
-                                        this.schedule_refresh_history(cx);
+                                        let db = Arc::clone(&this.db);
+                                        cx.spawn(async move |this, cx| {
+                                            let _ =
+                                                cx.background_executor()
+                                                    .spawn(async move {
+                                                        commands::delete_job(&db, job_id)
+                                                    })
+                                                    .await;
+                                            if let Some(this) = this.upgrade() {
+                                                this.update(cx, |this, cx| {
+                                                    this.schedule_refresh_history(cx);
+                                                });
+                                            }
+                                        })
+                                        .detach();
                                         cx.notify();
                                     })),
                             ),

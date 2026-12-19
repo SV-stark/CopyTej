@@ -4,6 +4,25 @@ All notable changes to the CopyTej project will be documented in this file. This
 
 ---
 
+## [0.7.2] - 2026-12-19
+
+### Performance Fast Paths & Benchmarks
+* **Small-File Fast Path (`<= 256 KB`):** Added single-pass synchronous read/write fast path in `copy_file_chunked` reusing the open file handle for timestamps and skipping redundant `SetFileAttributesW` for default `FILE_ATTRIBUTE_ARCHIVE`. Eliminates Tokio task/channel overhead for small files.
+* **Large-File Fast Path (Unthrottled, Unhashed):** Delegated fresh unhashed/unthrottled large file copies to `std::fs::copy` (kernel-tuned Win32 `CopyFileExW`) while keeping atomic `.copytej.part` staging + `MoveFileExW`. Reused the open destination handle (`into_std().await`) for timestamps on the chunked streaming path.
+* **Higher Small-File Concurrency:** Raised `SMALL_FILE_CONCURRENCY` from `4` to `8`.
+* **Measured SSD Benchmarks (`D:\` → `E:\`, `--release`):**
+  * `512 MB` single file (atomic, no verify): `0.760s` → **`0.252s` (`2,029.6 MB/s`)** — faster than Robocopy (`0.300s`) and Windows `cmd copy` (`0.311s`).
+  * `512 MB` single file (atomic + inline `BLAKE3`): `0.878s` → **`0.654s` (`782.9 MB/s`)**.
+  * `1,000 × 16 KB` small files (atomic, parallel ×8): `7.154s` (seq) / `1.370s` (×4) → **`0.756s` (`1,324 files/s`)** — **9.5× faster** than sequential baseline.
+* **Docs & GitHub Pages:** Replaced placeholder benchmark figures in `README.md` and `docs/index.html` with the measured `D:\` → `E:\` results.
+
+### UI Responsiveness & Header Polish
+* **Eliminated Click Lag & Event Floods:** Batch-drained `event_rx` in `app/src/ui/mod.rs`, gated `cx.notify()` on real visible state changes (ignoring unused `FileProgress` events), and throttled `copy_small_files_batch` emissions to every `100ms`.
+* **Zero UI-Thread Blocking Writes:** Added `save_setting_bg` and moved all SQLite writes (`set_setting`, `delete_job`, `clear_history`) and Explorer context menu registry calls onto `cx.background_executor()`.
+* **Cleaner Header:** Removed the `gpui-fast DX12` badge from the application header.
+
+---
+
 ## [0.7.1] - 2026-12-19
 
 ### Velopack Installer, Auto-Updates & Multi-Theme Support

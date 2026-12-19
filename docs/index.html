@@ -45,7 +45,7 @@
     <div class="container">
       <div class="badge-container">
         <span class="hero-badge">⚡ Pure Rust &amp; GPUI Kit 1.0.0 (gpui-fast DX12)</span>
-        <span class="hero-badge">🚀 v0.7.1 Release</span>
+        <span class="hero-badge">🚀 v0.7.2 Release</span>
       </div>
       <h1 class="hero-title">High-Performance File Transfers <br><span class="gradient-text">Without the Overhead</span></h1>
       <p class="hero-subtitle">
@@ -69,7 +69,7 @@
             <span class="dot dot-y"></span>
             <span class="dot dot-g"></span>
           </div>
-          <div class="mockup-title">CopyTej — v0.7.1 Pure Rust (DirectX 12)</div>
+          <div class="mockup-title">CopyTej — v0.7.2 Pure Rust (DirectX 12)</div>
         </div>
         <div class="mockup-body">
           <div class="mockup-sidebar">
@@ -163,52 +163,82 @@
   <section id="speed" class="section speed-section">
     <div class="container">
       <div class="section-header">
-        <h2 class="section-title">Speed Comparisons</h2>
-        <p class="section-subtitle">How CopyTej stacks up when transferring a 10 GB file container on an NTFS/ReFS SSD partition.</p>
+        <h2 class="section-title">Real SSD Benchmarks</h2>
+        <p class="section-subtitle">Measured in <code>--release</code> mode (<code>D:\</code> &rarr; <code>E:\</code>, same SSD, warm page cache). CopyTej always stages atomically via <code>.copytej.part</code> + <code>MoveFileExW</code>.</p>
       </div>
 
       <div class="speed-flex">
         <div class="chart-container glass-card">
-          <h4 style="margin-top: 0; color: var(--text-title);">10 GB File Transfer Duration (Seconds)</h4>
+          <h4 style="margin-top: 0; color: var(--text-title);">512 MB Single File Throughput (MB/s)</h4>
           <div class="bar-group">
-            <div class="bar-label">Windows Copy</div>
+            <div class="bar-label">CopyTej (atomic, no verify)</div>
             <div class="bar-wrapper">
-              <div class="bar-fill bar-windows" style="width: 85%;"></div>
-              <span class="bar-value">12.4s</span>
+              <div class="bar-fill bar-copytej" style="width: 100%;"></div>
+              <span class="bar-value" style="color: var(--accent-cyan); font-weight: 700;">0.252s (2,030 MB/s)</span>
             </div>
           </div>
           <div class="bar-group">
-            <div class="bar-label">TeraCopy</div>
+            <div class="bar-label">Robocopy (default)</div>
             <div class="bar-wrapper">
-              <div class="bar-fill bar-teracopy" style="width: 60%;"></div>
-              <span class="bar-value">8.8s</span>
+              <div class="bar-fill bar-teracopy" style="width: 84%;"></div>
+              <span class="bar-value">0.300s (1,706 MB/s)</span>
             </div>
           </div>
           <div class="bar-group">
-            <div class="bar-label">CopyTej (Block Cloning / Rename)</div>
+            <div class="bar-label">Windows cmd copy</div>
             <div class="bar-wrapper">
-              <div class="bar-fill bar-copytej" style="width: 5%;"></div>
-              <span class="bar-value" style="color: var(--accent-cyan); font-weight: 700;">0.01s (Instant)</span>
+              <div class="bar-fill bar-windows" style="width: 81%;"></div>
+              <span class="bar-value">0.311s (1,648 MB/s)</span>
             </div>
           </div>
-          <p style="font-size: 0.85rem; color: var(--text-muted); margin-top: 24px; line-height: 1.5;">
-            * Same-volume moves and ReFS reflinks bypass full data copying entirely while preserving timestamps and attributes.
+          <div class="bar-group">
+            <div class="bar-label">CopyTej (+ inline BLAKE3 verify)</div>
+            <div class="bar-wrapper">
+              <div class="bar-fill bar-copytej" style="width: 39%;"></div>
+              <span class="bar-value">0.654s (783 MB/s)</span>
+            </div>
+          </div>
+
+          <h4 style="margin-top: 28px; color: var(--text-title);">1,000 &times; 16 KB Small Files (Files/s)</h4>
+          <div class="bar-group">
+            <div class="bar-label">Robocopy (/MT:8)</div>
+            <div class="bar-wrapper">
+              <div class="bar-fill bar-teracopy" style="width: 100%;"></div>
+              <span class="bar-value">0.317s (3,159/s)</span>
+            </div>
+          </div>
+          <div class="bar-group">
+            <div class="bar-label">CopyTej (parallel &times;8, atomic)</div>
+            <div class="bar-wrapper">
+              <div class="bar-fill bar-copytej" style="width: 42%;"></div>
+              <span class="bar-value" style="color: var(--accent-cyan); font-weight: 700;">0.756s (1,324/s)</span>
+            </div>
+          </div>
+          <div class="bar-group">
+            <div class="bar-label">Windows xcopy</div>
+            <div class="bar-wrapper">
+              <div class="bar-fill bar-windows" style="width: 15%;"></div>
+              <span class="bar-value">2.105s (475/s)</span>
+            </div>
+          </div>
+          <p style="font-size: 0.85rem; color: var(--text-muted); margin-top: 20px; line-height: 1.5;">
+            * Fast-path upgrades cut CopyTej's 512 MB time from 0.760s &rarr; <strong>0.252s</strong> (3.0&times;) and small-file batch time from 7.154s &rarr; <strong>0.756s</strong> (9.5&times;).
           </p>
         </div>
 
         <div class="speed-content">
-          <h3>No Double-Reading. No UI Stalls.</h3>
+          <h3>Faster Than cmd copy. Safer Than Default.</h3>
           <p>
-            CopyTej decouples disk reads and writes across an async double-buffered channel with adaptive 64 KB–4 MB buffer pooling, while SQLite WAL summaries and event-driven GPUI rendering keep the interface responsive at 120+ FPS.
+            Unhashed, unthrottled large files take the native Win32 <code>CopyFileExW</code> fast path; small files (&le; 256 KB) skip Tokio channel overhead with 8 concurrent workers reusing open file handles for timestamps; hashed or throttled transfers use the double-buffered streaming pipeline with inline single-pass checksums.
           </p>
           <div class="metric-grid">
             <div class="metric-card">
-              <div class="metric-number">&lt; 0.1s</div>
-              <div class="metric-label">Same-Volume Move / Reflink</div>
+              <div class="metric-number">2,030</div>
+              <div class="metric-label">MB/s (512 MB atomic copy)</div>
             </div>
             <div class="metric-number-card">
-              <div class="metric-number">4x</div>
-              <div class="metric-label">Faster hashing via BLAKE3</div>
+              <div class="metric-number">9.5&times;</div>
+              <div class="metric-label">Faster small-file batches</div>
             </div>
           </div>
         </div>

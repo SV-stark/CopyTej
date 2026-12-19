@@ -239,12 +239,7 @@ impl CopyTejApp {
                             .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                 this.enable_atomic = *checked;
                                 let val = if *checked { "true" } else { "false" };
-                                let _ = commands::set_setting(
-                                    &this.engine,
-                                    &this.db,
-                                    "enable_atomic",
-                                    val,
-                                );
+                                this.save_setting_bg("enable_atomic", val, cx);
                                 cx.notify();
                             })),
                     ),

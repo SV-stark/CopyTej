@@ -117,6 +117,10 @@ impl GlobalRateLimiter {
             tokio::time::sleep(dur).await;
         }
     }
+
+    pub fn is_unlimited(&self) -> bool {
+        self.limit_kbps.load(Ordering::Relaxed) == 0
+    }
 }
 
 pub struct TransferEngine {
@@ -293,6 +297,46 @@ pub fn atomic_rename_file(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
 
+fn copy_times_to_handle(src_meta: &std::fs::Metadata, dest_file: &std::fs::File) {
+    let mut times = std::fs::FileTimes::new();
+    let mut has_times = false;
+    if let Ok(modified) = src_meta.modified() {
+        times = times.set_modified(modified);
+        has_times = true;
+    }
+    if let Ok(accessed) = src_meta.accessed() {
+        times = times.set_accessed(accessed);
+        has_times = true;
+    }
+    #[cfg(windows)]
+    if let Ok(created) = src_meta.created() {
+        use std::os::windows::fs::FileTimesExt;
+        times = times.set_created(created);
+        has_times = true;
+    }
+    if has_times {
+        let _ = dest_file.set_times(times);
+    }
+}
+
+fn hash_bytes(data: &[u8], algo: hasher::HashAlgorithm) -> String {
+    match algo {
+        hasher::HashAlgorithm::Blake3 => blake3::hash(data).to_hex().to_string(),
+        hasher::HashAlgorithm::XxHash3 => {
+            format!("{:016x}", xxhash_rust::xxh3::xxh3_64(data))
+        }
+        hasher::HashAlgorithm::Crc32 => format!("{:08x}", crc32fast::hash(data)),
+        hasher::HashAlgorithm::Md5 => format!("{:x}", md5::compute(data)),
+        hasher::HashAlgorithm::Sha256 => {
+            use sha2::Digest;
+            sha2::Sha256::digest(data)
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect()
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 pub async fn copy_file_chunked<F>(
     src_path: &Path,
@@ -406,6 +450,129 @@ where
                 }
             }
         }
+    }
+
+    let file_len = match std::fs::metadata(src_path) {
+        Ok(m) => m.len(),
+        Err(e) => {
+            return Err(crate::errors::CopyError::IoWithPath {
+                path: src_path.to_string_lossy().to_string(),
+                source: e,
+            });
+        }
+    };
+
+    if let Some(expected) = expected_size {
+        if expected != file_len {
+            return Err(crate::errors::CopyError::SizeChanged {
+                expected,
+                actual: file_len,
+            });
+        }
+    }
+
+    // Fast path for small files (<= 256 KB) when starting fresh and unthrottled:
+    // single sync read/write reusing the handle, avoiding Tokio channel & task overhead.
+    const SMALL_FAST_PATH_BYTES: u64 = 256 * 1024;
+    if effective_start == 0
+        && file_len <= SMALL_FAST_PATH_BYTES
+        && rate_limiter.is_unlimited()
+        && !cancel_flag.load(Ordering::SeqCst)
+        && !pause_flag.load(Ordering::SeqCst)
+    {
+        let src_buf = src_path.to_path_buf();
+        let write_buf = actual_write_path.clone();
+        let dest_buf = dest_path.to_path_buf();
+        let (written, src_hash) = tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let src_meta =
+                std::fs::metadata(&src_buf).map_err(|e| crate::errors::CopyError::IoWithPath {
+                    path: src_buf.to_string_lossy().to_string(),
+                    source: e,
+                })?;
+            let data =
+                std::fs::read(&src_buf).map_err(|e| crate::errors::CopyError::IoWithPath {
+                    path: src_buf.to_string_lossy().to_string(),
+                    source: e,
+                })?;
+            let hash = hash_algorithm.map(|algo| hash_bytes(&data, algo));
+
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&write_buf)
+                .map_err(|e| crate::errors::CopyError::IoWithPath {
+                    path: write_buf.to_string_lossy().to_string(),
+                    source: e,
+                })?;
+            out.write_all(&data)
+                .map_err(|e| crate::errors::CopyError::IoWithPath {
+                    path: write_buf.to_string_lossy().to_string(),
+                    source: e,
+                })?;
+            copy_times_to_handle(&src_meta, &out);
+            drop(out);
+
+            #[cfg(windows)]
+            {
+                let attrs = std::os::windows::fs::MetadataExt::file_attributes(&src_meta);
+                // Skip redundant SetFileAttributesW for plain FILE_ATTRIBUTE_ARCHIVE (0x20)
+                if attrs != 0x20 {
+                    set_win32_attributes(&write_buf, attrs);
+                }
+            }
+
+            if enable_atomic && write_buf != dest_buf {
+                atomic_rename_file(&write_buf, &dest_buf).map_err(|e| {
+                    crate::errors::CopyError::IoWithPath {
+                        path: dest_buf.to_string_lossy().to_string(),
+                        source: e,
+                    }
+                })?;
+            }
+            Ok::<(u64, Option<String>), crate::errors::CopyError>((data.len() as u64, hash))
+        })
+        .await
+        .map_err(crate::errors::CopyError::Join)??;
+
+        progress_callback(written);
+        return Ok((written, src_hash));
+    }
+
+    // Fast path for unhashed, unthrottled large files starting from 0:
+    // delegates to std::fs::copy (Win32 CopyFileExW kernel-tuned copy on Windows).
+    if effective_start == 0
+        && hash_algorithm.is_none()
+        && rate_limiter.is_unlimited()
+        && !cancel_flag.load(Ordering::SeqCst)
+        && !pause_flag.load(Ordering::SeqCst)
+    {
+        let src_buf = src_path.to_path_buf();
+        let write_buf = actual_write_path.clone();
+        let dest_buf = dest_path.to_path_buf();
+        let written = tokio::task::spawn_blocking(move || {
+            let copied = std::fs::copy(&src_buf, &write_buf).map_err(|e| {
+                crate::errors::CopyError::IoWithPath {
+                    path: src_buf.to_string_lossy().to_string(),
+                    source: e,
+                }
+            })?;
+            if enable_atomic && write_buf != dest_buf {
+                atomic_rename_file(&write_buf, &dest_buf).map_err(|e| {
+                    crate::errors::CopyError::IoWithPath {
+                        path: dest_buf.to_string_lossy().to_string(),
+                        source: e,
+                    }
+                })?;
+            }
+            Ok::<u64, crate::errors::CopyError>(copied)
+        })
+        .await
+        .map_err(crate::errors::CopyError::Join)??;
+
+        progress_callback(written);
+        return Ok((written, None));
     }
 
     let mut src_file =
@@ -653,7 +820,7 @@ where
         crc32_hasher.map(|hasher| format!("{:08x}", hasher.finalize()))
     };
 
-    // Flush destination file
+    // Flush destination file and reuse the open handle for setting timestamps
     dest_file
         .flush()
         .await
@@ -661,30 +828,9 @@ where
             path: actual_write_path.to_string_lossy().to_string(),
             source: e,
         })?;
-    drop(dest_file);
-
-    // Try copy timestamps (Creation, Last Access, Last Modified)
-    let mut times = std::fs::FileTimes::new();
-    let mut has_times = false;
-    if let Ok(modified) = file_metadata.modified() {
-        times = times.set_modified(modified);
-        has_times = true;
-    }
-    if let Ok(accessed) = file_metadata.accessed() {
-        times = times.set_accessed(accessed);
-        has_times = true;
-    }
-    #[cfg(windows)]
-    if let Ok(created) = file_metadata.created() {
-        use std::os::windows::fs::FileTimesExt;
-        times = times.set_created(created);
-        has_times = true;
-    }
-    if has_times {
-        if let Ok(dest_std_file) = std::fs::File::open(&actual_write_path) {
-            let _ = dest_std_file.set_times(times);
-        }
-    }
+    let dest_std_file = dest_file.into_std().await;
+    copy_times_to_handle(&file_metadata, &dest_std_file);
+    drop(dest_std_file);
 
     // Try copy Windows File Attributes (Hidden, Read-Only, System, Archive)
     #[cfg(windows)]

@@ -14,7 +14,7 @@ use tokio::sync::{Notify, Semaphore, broadcast};
 use uuid::Uuid;
 
 const SMALL_FILE_THRESHOLD: u64 = 1024 * 1024;
-const SMALL_FILE_CONCURRENCY: usize = 4;
+const SMALL_FILE_CONCURRENCY: usize = 8;
 
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -1243,6 +1243,7 @@ impl QueueManager {
         let cancel_flag = self.engine.get_or_create_cancel_flag(job_id);
         let pause_flag = self.engine.get_or_create_pause_flag(job_id);
         let overall_added = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let last_emit = Arc::new(Mutex::new(Instant::now()));
         let batch_start = Instant::now();
         let mut join_set = tokio::task::JoinSet::new();
 
@@ -1254,6 +1255,7 @@ impl QueueManager {
             let cancel = Arc::clone(&cancel_flag);
             let pause = Arc::clone(&pause_flag);
             let overall_added_ref = Arc::clone(&overall_added);
+            let last_emit_ref = Arc::clone(&last_emit);
 
             join_set.spawn(async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
@@ -1270,12 +1272,6 @@ impl QueueManager {
                 if let Some(parent) = dest_path.parent() {
                     let _ = tokio::fs::create_dir_all(parent).await;
                 }
-
-                let _ = event_tx.send(TransferEvent::FileStatus {
-                    job_id: job_id.to_string(),
-                    src_path: file.src.clone(),
-                    status: "Copying".to_string(),
-                });
 
                 let res = copy_file_chunked(
                     Path::new(&file.src),
@@ -1314,24 +1310,37 @@ impl QueueManager {
                                         Some(dh),
                                         None,
                                     );
-                                    let _ = event_tx.send(TransferEvent::FileStatus {
-                                        job_id: job_id.to_string(),
-                                        src_path: file.src,
-                                        status: "Done".to_string(),
-                                    });
-                                    let elapsed = batch_start.elapsed().as_secs_f64();
-                                    let speed_bps = if elapsed > 0.05 {
-                                        ((new_overall.saturating_sub(base_overall_bytes)) as f64
-                                            / elapsed)
-                                            as u64
-                                    } else {
-                                        0
+                                    let should_emit = {
+                                        let mut last =
+                                            last_emit_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                        if last.elapsed() >= Duration::from_millis(100) {
+                                            *last = Instant::now();
+                                            true
+                                        } else {
+                                            false
+                                        }
                                     };
-                                    let _ = event_tx.send(TransferEvent::JobProgress {
-                                        job_id: job_id.to_string(),
-                                        bytes_done: new_overall,
-                                        speed_bps,
-                                    });
+                                    if should_emit {
+                                        let elapsed = batch_start.elapsed().as_secs_f64();
+                                        let speed_bps = if elapsed > 0.05 {
+                                            ((new_overall.saturating_sub(base_overall_bytes))
+                                                as f64
+                                                / elapsed)
+                                                as u64
+                                        } else {
+                                            0
+                                        };
+                                        let _ = event_tx.send(TransferEvent::FileStatus {
+                                            job_id: job_id.to_string(),
+                                            src_path: file.src,
+                                            status: "Copying".to_string(),
+                                        });
+                                        let _ = event_tx.send(TransferEvent::JobProgress {
+                                            job_id: job_id.to_string(),
+                                            bytes_done: new_overall,
+                                            speed_bps,
+                                        });
+                                    }
                                     (bytes_written, 0usize, None)
                                 }
                                 (Ok(sh), Ok(dh)) => {
@@ -1372,16 +1381,35 @@ impl QueueManager {
                                 None,
                                 None,
                             );
-                            let _ = event_tx.send(TransferEvent::FileStatus {
-                                job_id: job_id.to_string(),
-                                src_path: file.src,
-                                status: "Done".to_string(),
-                            });
-                            let _ = event_tx.send(TransferEvent::JobProgress {
-                                job_id: job_id.to_string(),
-                                bytes_done: new_overall,
-                                speed_bps: 0,
-                            });
+                            let should_emit = {
+                                let mut last =
+                                    last_emit_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                if last.elapsed() >= Duration::from_millis(100) {
+                                    *last = Instant::now();
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if should_emit {
+                                let elapsed = batch_start.elapsed().as_secs_f64();
+                                let speed_bps = if elapsed > 0.05 {
+                                    ((new_overall.saturating_sub(base_overall_bytes)) as f64
+                                        / elapsed) as u64
+                                } else {
+                                    0
+                                };
+                                let _ = event_tx.send(TransferEvent::FileStatus {
+                                    job_id: job_id.to_string(),
+                                    src_path: file.src,
+                                    status: "Copying".to_string(),
+                                });
+                                let _ = event_tx.send(TransferEvent::JobProgress {
+                                    job_id: job_id.to_string(),
+                                    bytes_done: new_overall,
+                                    speed_bps,
+                                });
+                            }
                             (bytes_written, 0usize, None)
                         }
                     }

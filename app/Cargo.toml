@@ -1,6 +1,6 @@
 [package]
 name = "copytej-app"
-version = "0.7.1"
+version = "0.7.2"
 description = "CopyTej — Modern Pure Rust File Transfer Utility with GPUI"
 authors = ["SV-Stark"]
 edition = "2024"
